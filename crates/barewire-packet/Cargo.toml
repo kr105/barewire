@@ -1,0 +1,13 @@
+[package]
+name = "barewire-packet"
+description = "Zero-copy parsing and emission of Ethernet packets"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+
+[lints]
+workspace = true
