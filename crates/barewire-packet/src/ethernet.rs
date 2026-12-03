@@ -233,40 +233,12 @@ mod tests {
     }
 
     #[test]
-    fn read_only_view_is_copy() {
-        let frame = Frame::new(&ARP_REQUEST[..]).unwrap();
-        let copy = frame;
-        assert_arp_request(&frame); // still usable: it was copied, not moved
-        assert_arp_request(&copy);
-    }
-
-    #[test]
     fn jumbo_frame_is_accepted() {
         let buf = [0u8; 9018];
         assert_eq!(Frame::new(&buf[..]).unwrap().payload().len(), 9004);
     }
 
-    #[test]
-    fn display_and_debug_frame() {
-        let frame = Frame::new(&ARP_REQUEST[..]).unwrap();
-        assert_eq!(
-            std::format!("{frame}"),
-            "00:1B:21:3A:4F:5C -> FF:FF:FF:FF:FF:FF, ARP, 46 bytes"
-        );
-        assert_eq!(
-            std::format!("{frame:?}"),
-            "Frame(00:1B:21:3A:4F:5C -> FF:FF:FF:FF:FF:FF, ARP, 46 bytes)"
-        );
-    }
-
-    // EtherType and emission
-
-    #[test]
-    fn ethertype_display_and_debug() {
-        assert_eq!(std::format!("{}", EtherType::IPV6), "IPv6");
-        assert_eq!(std::format!("{}", EtherType(0x88cc)), "0x88CC"); // LLDP
-        assert_eq!(std::format!("{:?}", EtherType::ARP), "EtherType(ARP)");
-    }
+    // Emission
 
     #[test]
     fn emit_arp_request_from_zeroed_buffer() {

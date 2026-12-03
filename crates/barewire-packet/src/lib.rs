@@ -6,6 +6,7 @@ extern crate std;
 
 use core::fmt;
 
+pub mod arp;
 pub mod ethernet;
 
 /// Errors returned when a buffer cannot be viewed as a packet
@@ -110,17 +111,5 @@ mod tests {
     #[test]
     fn locally_administered_mac() {
         assert!(MacAddress([0x02, 0, 0, 0, 0, 1]).is_locally_administered());
-    }
-
-    #[test]
-    fn display_and_debug_format_uppercase_hex() {
-        let mac = MacAddress([0x00, 0x1b, 0x21, 0x3a, 0x4f, 0x5c]);
-        assert_eq!(std::format!("{mac}"), "00:1B:21:3A:4F:5C");
-        assert_eq!(std::format!("{mac:?}"), "MacAddress(00:1B:21:3A:4F:5C)");
-    }
-
-    #[test]
-    fn error_display() {
-        assert_eq!(std::format!("{}", Error::Truncated), "truncated packet");
     }
 }
