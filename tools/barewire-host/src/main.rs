@@ -1,0 +1,91 @@
+//! Runs barewire on a real network interface for testing
+
+use std::env;
+use std::io;
+use std::process::ExitCode;
+use std::time::Instant;
+
+use device::tap::TapDevice;
+
+mod device;
+mod host;
+
+const USAGE: &str = "usage: barewire-host [INTERFACE]  (default: tap0)";
+
+/// The interface used when none is given
+const DEFAULT_INTERFACE: &str = "tap0";
+
+/// What the command line asks for
+#[derive(Debug, PartialEq)]
+enum Command {
+    /// Run the host on a TAP device
+    Run { interface: String },
+    /// Print the usage
+    Help,
+}
+
+/// Reads the arguments that follow the program name
+fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Command, String> {
+    let args: Vec<String> = args.into_iter().collect();
+    if args.iter().any(|arg| arg == "-h" || arg == "--help") {
+        return Ok(Command::Help);
+    }
+    let mut interface = None;
+    for arg in args {
+        if arg.starts_with('-') || interface.is_some() {
+            return Err(format!("unexpected argument '{arg}'"));
+        }
+        interface = Some(arg);
+    }
+    Ok(Command::Run {
+        interface: interface.unwrap_or_else(|| DEFAULT_INTERFACE.to_string()),
+    })
+}
+
+/// What to suggest when opening the device fails, for the failures that
+/// have a usual cause
+fn open_hint(err: &io::Error) -> Option<&'static str> {
+    match err.kind() {
+        io::ErrorKind::PermissionDenied => Some("create it for your user with scripts/tap-up.sh"),
+        io::ErrorKind::ResourceBusy => Some("another process has it open"),
+        _ => None,
+    }
+}
+
+fn main() -> ExitCode {
+    let interface = match parse_args(env::args().skip(1)) {
+        Ok(Command::Run { interface }) => interface,
+        Ok(Command::Help) => {
+            println!("{USAGE}");
+            return ExitCode::SUCCESS;
+        }
+        Err(msg) => {
+            eprintln!("barewire-host: {msg}\n{USAGE}");
+            return ExitCode::from(2);
+        }
+    };
+
+    let mut device = match TapDevice::open(&interface) {
+        Ok(device) => device,
+        Err(err) => {
+            eprintln!("barewire-host: cannot open {interface}: {err}");
+            if let Some(hint) = open_hint(&err) {
+                eprintln!("hint: {hint}");
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+
+    eprintln!("listening on {interface} (Ctrl-C to stop)");
+
+    let start = Instant::now();
+
+    let Err(err) = host::run(&mut device, &mut io::stdout().lock(), || start.elapsed());
+    if err.kind() == io::ErrorKind::BrokenPipe {
+        return ExitCode::SUCCESS;
+    }
+
+    eprintln!("barewire-host: {interface}: {err}");
+
+    ExitCode::FAILURE
+}

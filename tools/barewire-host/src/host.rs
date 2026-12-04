@@ -1,0 +1,45 @@
+//! What the host does with the frames its device receives
+
+use std::convert::Infallible;
+use std::io::{self, Write};
+use std::time::Duration;
+
+use barewire_packet::arp;
+use barewire_packet::ethernet::{EtherType, Frame};
+
+use crate::device::Device;
+
+/// One line describing a received frame, prefixed with the seconds since
+/// the host started
+///
+/// For the protocols barewire decodes, the line ends with a summary of the
+/// payload, such as `: who-has 10.77.0.2 tell 10.77.0.1` for an ARP request
+pub fn frame_line(elapsed: Duration, bytes: &[u8]) -> String {
+    let secs = elapsed.as_secs_f64();
+    let frame = match Frame::new(bytes) {
+        Ok(frame) => frame,
+        Err(err) => return format!("{secs:>9.3} error: {err}, {} bytes", bytes.len()),
+    };
+    let summary = match frame.ethertype() {
+        EtherType::ARP => match arp::Packet::new(frame.payload()) {
+            Ok(packet) => format!(": {packet}"),
+            Err(err) => format!(": {err}"),
+        },
+        _ => String::new(),
+    };
+    format!("{secs:>9.3} {frame}{summary}")
+}
+
+/// Prints a line for every frame the device receives
+///
+/// Runs until receiving or writing fails, and returns that error
+pub fn run<D: Device, W: Write>(
+    device: &mut D,
+    out: &mut W,
+    mut clock: impl FnMut() -> Duration,
+) -> io::Result<Infallible> {
+    loop {
+        let frame = device.receive()?;
+        writeln!(out, "{}", frame_line(clock(), frame.as_ref()))?;
+    }
+}

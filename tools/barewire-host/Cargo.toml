@@ -1,0 +1,23 @@
+[package]
+name = "barewire-host"
+description = "Runs barewire on a real network interface for testing"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+publish = false
+
+# Its own workspace, so its dependencies stay out of the library's Cargo.lock
+[workspace]
+
+[dependencies]
+barewire-packet = { path = "../../crates/barewire-packet" }
+# Without default features: the default "tokio" feature pulls in tokio-core and futures 0.1
+tun-tap = { version = "0.1.4", default-features = false }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
