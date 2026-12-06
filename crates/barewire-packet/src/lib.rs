@@ -9,6 +9,7 @@ use core::fmt;
 pub mod arp;
 mod checksum;
 pub mod ethernet;
+pub mod icmpv4;
 pub mod ipv4;
 
 /// Errors returned when a buffer cannot be viewed as a packet

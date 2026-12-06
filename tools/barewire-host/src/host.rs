@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use barewire_linux::Device;
 use barewire_packet::ethernet::{EtherType, Frame};
-use barewire_packet::{arp, ipv4};
+use barewire_packet::{IpProtocol, arp, icmpv4, ipv4};
 
 /// One line describing a received frame, prefixed with the seconds since
 /// the host started
@@ -25,12 +25,24 @@ pub fn frame_line(elapsed: Duration, bytes: &[u8]) -> String {
             Err(err) => format!(": {err}"),
         },
         EtherType::IPV4 => match ipv4::Packet::new(frame.payload()) {
-            Ok(packet) => format!(": {packet}"),
+            Ok(packet) => ipv4_summary(&packet),
             Err(err) => format!(": {err}"),
         },
         _ => String::new(),
     };
     format!("{secs:>9.3} {frame}{summary}")
+}
+
+/// The summary of an IPv4 packet, and of the ICMP message in it, if any
+fn ipv4_summary(packet: &ipv4::Packet<&[u8]>) -> String {
+    // Only the first fragment of a message has its header
+    if packet.protocol() != IpProtocol::ICMP || packet.fragment_offset() != 0 {
+        return format!(": {packet}");
+    }
+    match icmpv4::Message::new(packet.payload()) {
+        Ok(message) => format!(": {packet}: {message}"),
+        Err(err) => format!(": {packet}: {err}"),
+    }
 }
 
 /// Prints a line for every frame the device receives

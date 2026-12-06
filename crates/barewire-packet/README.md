@@ -1,6 +1,6 @@
 # barewire-packet
 
-Zero-copy parsing and emission of Ethernet, ARP and IPv4 packets
+Zero-copy parsing and emission of Ethernet, ARP, IPv4 and ICMP packets
 
 ```rust
 use barewire_packet::MacAddress;

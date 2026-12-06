@@ -42,12 +42,14 @@ const FRAGMENT_OFFSET: u16 = 0x1fff;
 /// copied. `T` is the buffer: `&[u8]` gives a read-only view, while
 /// `&mut [u8]` or an owned array can also be written.
 ///
-/// [`new`](Self::new) checks the version and the two lengths, so that
-/// `20 ≤ header length ≤ total length ≤ buffer length`, and the accessors
-/// never panic. This assumes `T` hands out the same bytes on every `as_ref`
-/// and `as_mut` call, as all standard buffer types do. Bytes past the total
-/// length, such as Ethernet padding, are ignored, and
-/// [`into_inner`](Self::into_inner) returns them with the rest.
+/// [`new`](Self::new) takes a whole packet: it checks the version and the two
+/// lengths, so that `20 ≤ header length ≤ total length ≤ buffer length`.
+/// [`new_truncated`](Self::new_truncated) also takes a packet cut short after
+/// its header. Either way, the accessors never panic. This assumes `T` hands
+/// out the same bytes on every `as_ref` and `as_mut` call, as all standard
+/// buffer types do. Bytes past the total length, such as Ethernet padding,
+/// are ignored, and [`into_inner`](Self::into_inner) returns them with the
+/// rest.
 ///
 /// Options are skipped, not interpreted: [`options`](Self::options) returns
 /// their raw bytes. The checksum is not verified until
@@ -60,7 +62,7 @@ pub struct Packet<T> {
 }
 
 impl<T: AsRef<[u8]>> Packet<T> {
-    /// Wraps a buffer holding a received packet, checking its header
+    /// Wraps a buffer holding a whole packet, checking its header
     ///
     /// # Errors
     ///
@@ -69,21 +71,49 @@ impl<T: AsRef<[u8]>> Packet<T> {
     /// if the version is not 4, the header is shorter than
     /// [`MIN_HEADER_LEN`], or the total length is shorter than the header.
     pub fn new(buffer: T) -> Result<Self, Error> {
-        let len = buffer.as_ref().len();
-        if len < MIN_HEADER_LEN {
-            return Err(Error::Truncated);
-        }
         let packet = Self { buffer };
-        if packet.buffer.as_ref()[field::VER_IHL] >> 4 != 4
-            || packet.header_len() < MIN_HEADER_LEN
-            || packet.total_len() < packet.header_len()
-        {
-            return Err(Error::Malformed);
-        }
-        if packet.total_len() > len {
+        packet.check_header()?;
+        if packet.total_len() > packet.buffer.as_ref().len() {
             return Err(Error::Truncated);
         }
         Ok(packet)
+    }
+
+    /// Wraps a buffer holding a packet that may be cut short after its
+    /// header, such as the one an ICMP error quotes (RFC 792) or one from a
+    /// capture that did not keep whole packets
+    ///
+    /// The [`payload`](Self::payload) can end anywhere, or be empty: check its
+    /// length before reading the ports of a TCP or UDP packet. Check
+    /// [`fragment_offset`](Self::fragment_offset) too: only the first fragment
+    /// has them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Truncated`] if the buffer is shorter than the header,
+    /// and [`Error::Malformed`] in the same cases as [`new`](Self::new).
+    pub fn new_truncated(buffer: T) -> Result<Self, Error> {
+        let packet = Self { buffer };
+        packet.check_header()?;
+        Ok(packet)
+    }
+
+    /// Checks that the header is valid and that the buffer holds all of it
+    fn check_header(&self) -> Result<(), Error> {
+        let bytes = self.buffer.as_ref();
+        if bytes.len() < MIN_HEADER_LEN {
+            return Err(Error::Truncated);
+        }
+        if bytes[field::VER_IHL] >> 4 != 4
+            || self.header_len() < MIN_HEADER_LEN
+            || self.total_len() < self.header_len()
+        {
+            return Err(Error::Malformed);
+        }
+        if self.header_len() > bytes.len() {
+            return Err(Error::Truncated);
+        }
+        Ok(())
     }
 
     /// Consumes the view and returns the underlying buffer, padding included
@@ -106,6 +136,8 @@ impl<T: AsRef<[u8]>> Packet<T> {
     }
 
     /// Returns the length of the packet in bytes, header included
+    ///
+    /// This is what the header says, even if the packet was cut short.
     #[must_use]
     pub fn total_len(&self) -> usize {
         usize::from(u16::from_be_bytes(self.read(field::TOTAL_LEN)))
@@ -194,11 +226,16 @@ impl<T: AsRef<[u8]>> Packet<T> {
         &self.buffer.as_ref()[MIN_HEADER_LEN..self.header_len()]
     }
 
+    /// Returns where the payload is in the buffer
+    fn payload_range(&self) -> Range<usize> {
+        self.header_len()..self.total_len().min(self.buffer.as_ref().len())
+    }
+
     /// Returns the payload: from the end of the header to the total length,
-    /// so without any Ethernet padding
+    /// so without any Ethernet padding, or to where the packet was cut short
     #[must_use]
     pub fn payload(&self) -> &[u8] {
-        &self.buffer.as_ref()[self.header_len()..self.total_len()]
+        &self.buffer.as_ref()[self.payload_range()]
     }
 
     /// Returns `true` if the stored checksum matches the header, options
@@ -320,11 +357,11 @@ impl<T: AsRef<[u8]> + AsMut<[u8]>> Packet<T> {
     }
 
     /// Returns the payload, writable: from the end of the header to the total
-    /// length
+    /// length, or to where the packet was cut short
     #[must_use]
     pub fn payload_mut(&mut self) -> &mut [u8] {
-        let payload = self.header_len()..self.total_len();
-        &mut self.buffer.as_mut()[payload]
+        let range = self.payload_range();
+        &mut self.buffer.as_mut()[range]
     }
 
     /// Computes the header checksum, options included, and writes it
@@ -406,6 +443,49 @@ mod tests {
 
     // Constructors
 
+    /// Checks that the view exists exactly when `payload_len` does, and that
+    /// nothing in it panics
+    fn check_view(
+        view: Result<Packet<&mut [u8]>, Error>,
+        payload_len: Option<usize>,
+        case: (usize, u8, usize),
+    ) {
+        match (view, payload_len) {
+            (Ok(mut packet), Some(payload_len)) => {
+                let _ = (packet.dscp(), packet.ecn(), packet.identification());
+                let _ = (packet.dont_fragment(), packet.more_fragments());
+                let _ = (packet.fragment_offset(), packet.ttl(), packet.protocol());
+                let _ = (packet.checksum(), packet.source(), packet.destination());
+                let _ = (packet.options(), packet.verify_checksum());
+                let _ = std::format!("{packet}");
+                assert_eq!(
+                    packet.payload().len(),
+                    payload_len,
+                    "len, IHL, total: {case:?}"
+                );
+                packet.set_dscp(0xff);
+                packet.set_ecn(0xff);
+                packet.set_identification(0xffff);
+                packet.set_dont_fragment(true);
+                packet.set_more_fragments(true);
+                packet.set_fragment_offset(0xffff);
+                packet.set_ttl(0xff);
+                packet.set_protocol(IpProtocol::UDP);
+                packet.set_checksum(0xffff);
+                packet.set_source(Ipv4Addr::BROADCAST);
+                packet.set_destination(Ipv4Addr::BROADCAST);
+                packet.fill_checksum();
+                assert_eq!(
+                    packet.payload_mut().len(),
+                    payload_len,
+                    "len, IHL, total: {case:?}"
+                );
+            }
+            (Err(_), None) => {}
+            (view, _) => panic!("len, IHL, total: {case:?}, got {view:?}"),
+        }
+    }
+
     #[test]
     fn views_never_panic_at_any_length() {
         let mut buf = [0u8; 64];
@@ -415,36 +495,13 @@ mod tests {
                 for total in [0, 19, 20, header_len, len, len + 1, 0xffff] {
                     buf[0] = 0x40 | ihl;
                     buf[2..4].copy_from_slice(&u16::try_from(total).unwrap().to_be_bytes());
-                    let valid = len >= MIN_HEADER_LEN
-                        && header_len >= MIN_HEADER_LEN
-                        && header_len <= total
-                        && total <= len;
-                    match Packet::new(&mut buf[..len]) {
-                        Ok(mut packet) => {
-                            assert!(valid, "len {len}, IHL {ihl}, total {total}");
-                            let _ = (packet.dscp(), packet.ecn(), packet.identification());
-                            let _ = (packet.dont_fragment(), packet.more_fragments());
-                            let _ = (packet.fragment_offset(), packet.ttl(), packet.protocol());
-                            let _ = (packet.checksum(), packet.source(), packet.destination());
-                            let _ = (packet.options(), packet.verify_checksum());
-                            let _ = std::format!("{packet}");
-                            assert_eq!(packet.payload().len(), total - header_len);
-                            packet.set_dscp(0xff);
-                            packet.set_ecn(0xff);
-                            packet.set_identification(0xffff);
-                            packet.set_dont_fragment(true);
-                            packet.set_more_fragments(true);
-                            packet.set_fragment_offset(0xffff);
-                            packet.set_ttl(0xff);
-                            packet.set_protocol(IpProtocol::UDP);
-                            packet.set_checksum(0xffff);
-                            packet.set_source(Ipv4Addr::BROADCAST);
-                            packet.set_destination(Ipv4Addr::BROADCAST);
-                            packet.fill_checksum();
-                            assert_eq!(packet.payload_mut().len(), total - header_len);
-                        }
-                        Err(_) => assert!(!valid, "len {len}, IHL {ihl}, total {total}"),
-                    }
+                    let readable =
+                        MIN_HEADER_LEN <= header_len && header_len <= total && header_len <= len;
+                    let payload_len = readable.then(|| total.min(len) - header_len);
+                    let case = (len, ihl, total);
+                    check_view(Packet::new_truncated(&mut buf[..len]), payload_len, case);
+                    let payload_len = payload_len.filter(|_| total <= len);
+                    check_view(Packet::new(&mut buf[..len]), payload_len, case);
                 }
             }
         }
