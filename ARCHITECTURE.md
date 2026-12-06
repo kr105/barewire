@@ -244,7 +244,7 @@ faster, and current hosts already do, belongs.
 
 ## Not goals
 
-- Microcontrollers and systems without a heap. smoltcp serves them.
+- Microcontrollers and systems without a heap.
 - Forwarding between interfaces, as a router or a bridge does. Not for now.
 - Links other than Ethernet.
 - The POSIX sockets API (`socket`, `recv`, file descriptors) in the stack
@@ -260,7 +260,7 @@ smoltcp is the closest stack, and the right one where there is no heap. Its
 README describes it as "designed for bare-metal, real-time systems", with
 "simplicity and robustness" as goals. barewire takes the other side of each
 choice. The smoltcp column is the code of its `main` branch in December
-2026, where its README has fallen behind.
+2026.
 
 | | smoltcp | barewire |
 |---|---|---|

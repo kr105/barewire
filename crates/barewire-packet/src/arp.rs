@@ -246,8 +246,9 @@ impl<T: AsRef<[u8]>> fmt::Debug for Packet<T> {
 
 /// The link layer the packet's hardware addresses belong to
 ///
-/// Wraps the raw value, so every `u16` is representable, including types
-/// this crate does not decode
+/// IANA assigns the values, in the Hardware Types list of its Address
+/// Resolution Protocol (ARP) Parameters registry. Wraps the raw value, so
+/// every `u16` is representable, including types this crate does not decode
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HardwareType(pub u16);
 
@@ -275,8 +276,9 @@ impl fmt::Debug for HardwareType {
 
 /// The packet's operation type, such as request or reply
 ///
-/// Wraps the raw value, so every `u16` is representable, including types
-/// this crate does not decode
+/// IANA assigns the values, in the Operation Codes list of its Address
+/// Resolution Protocol (ARP) Parameters registry. Wraps the raw value, so
+/// every `u16` is representable, including types this crate does not decode
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Operation(pub u16);
 

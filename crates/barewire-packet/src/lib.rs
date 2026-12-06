@@ -7,19 +7,27 @@ extern crate std;
 use core::fmt;
 
 pub mod arp;
+mod checksum;
 pub mod ethernet;
+pub mod ipv4;
 
 /// Errors returned when a buffer cannot be viewed as a packet
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Error {
-    /// The buffer is shorter than the header requires
+    /// The buffer is shorter than the packet requires
     Truncated,
+    /// A header field is invalid, or contradicts another
+    Malformed,
+    /// The buffer is longer than the packet's length field can describe
+    TooLong,
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Truncated => f.write_str("truncated packet"),
+            Self::Malformed => f.write_str("malformed packet"),
+            Self::TooLong => f.write_str("packet too long"),
         }
     }
 }
@@ -78,6 +86,42 @@ impl fmt::Display for MacAddress {
 impl fmt::Debug for MacAddress {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "MacAddress({self})")
+    }
+}
+
+/// The protocol that follows an IP header: the protocol field of IPv4 and
+/// the next header field of IPv6 (RFC 8200)
+///
+/// IANA assigns the numbers, in its Assigned Internet Protocol Numbers
+/// registry. Wraps the raw value, so every `u8` is representable, including
+/// protocols this crate does not decode
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub struct IpProtocol(pub u8);
+
+impl IpProtocol {
+    /// Internet Control Message Protocol
+    pub const ICMP: Self = Self(1);
+    /// Transmission Control Protocol
+    pub const TCP: Self = Self(6);
+    /// User Datagram Protocol
+    pub const UDP: Self = Self(17);
+}
+
+impl fmt::Display for IpProtocol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::ICMP => f.write_str("ICMP"),
+            Self::TCP => f.write_str("TCP"),
+            Self::UDP => f.write_str("UDP"),
+            Self(raw) => write!(f, "0x{raw:02X}"),
+        }
+    }
+}
+
+/// Reuses `Display`, so values show as `IpProtocol(UDP)` instead of decimal
+impl fmt::Debug for IpProtocol {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "IpProtocol({self})")
     }
 }
 

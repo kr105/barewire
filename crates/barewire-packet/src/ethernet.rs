@@ -1,4 +1,4 @@
-//! Ethernet II frames
+//! Ethernet II frames (IEEE 802.3)
 
 use core::fmt;
 
@@ -19,8 +19,9 @@ pub const HEADER_LEN: usize = field::PAYLOAD.start;
 
 /// The protocol carried in the frame's payload
 ///
-/// Wraps the raw value, so every `u16` is representable, including values
-/// below `0x0600`, which are 802.3 length fields rather than `EtherType` values
+/// The IEEE Registration Authority assigns the values. Wraps the raw value,
+/// so every `u16` is representable, including values below `0x0600`, which
+/// are 802.3 length fields rather than `EtherType` values
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct EtherType(pub u16);
 

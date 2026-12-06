@@ -1,6 +1,6 @@
 [package]
 name = "barewire-packet"
-description = "Zero-copy parsing and emission of Ethernet and ARP packets"
+description = "Zero-copy parsing and emission of Ethernet, ARP and IPv4 packets"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
