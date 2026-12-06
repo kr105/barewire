@@ -3,7 +3,7 @@
 #![cfg(target_os = "linux")]
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 
 use barewire_linux::Device;
@@ -28,7 +28,7 @@ const TAP_FLAGS: c_short = (libc::IFF_TAP | libc::IFF_NO_PI) as c_short;
 /// creates
 ///
 /// Each `read` of `/dev/net/tun` copies one frame into the device's own
-/// buffer, which is then lent to the stack
+/// buffer, which is then lent to the stack, and each `write` sends one frame
 pub struct TapDevice {
     file: File,
     buffer: Box<[u8]>,
@@ -70,6 +70,11 @@ impl Device for TapDevice {
     fn receive(&mut self) -> io::Result<&[u8]> {
         let len = self.file.read(&mut self.buffer)?;
         Ok(&self.buffer[..len])
+    }
+
+    fn send(&mut self, frame: &[u8]) -> io::Result<()> {
+        // A single write: the kernel takes the whole frame or fails
+        self.file.write_all(frame)
     }
 }
 

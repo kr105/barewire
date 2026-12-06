@@ -8,9 +8,12 @@
 
 use std::env;
 use std::io;
+use std::net::Ipv4Addr;
 use std::process::ExitCode;
 use std::time::Instant;
 
+use barewire::Stack;
+use barewire::packet::MacAddress;
 #[cfg(target_os = "linux")]
 use barewire_tap::TapDevice;
 
@@ -20,6 +23,12 @@ const USAGE: &str = "usage: barewire-host [INTERFACE]  (default: tap0)";
 
 /// The interface used when none is given
 const DEFAULT_INTERFACE: &str = "tap0";
+
+/// The host's MAC address, locally administered
+const MAC: MacAddress = MacAddress([0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
+
+/// The host's IPv4 address, in the network that `scripts/tap-up.sh` sets up
+const IP: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 2);
 
 /// What the command line asks for
 #[derive(Debug, PartialEq)]
@@ -89,11 +98,21 @@ fn main() -> ExitCode {
         }
     };
 
-    eprintln!("listening on {interface} (Ctrl-C to stop)");
+    let mut stack = match Stack::new(MAC, IP) {
+        Ok(stack) => stack,
+        Err(err) => {
+            eprintln!("barewire-host: cannot create the stack: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    eprintln!("listening on {interface} as {IP}, {MAC} (Ctrl-C to stop)");
 
     let start = Instant::now();
 
-    let Err(err) = host::run(&mut device, &mut io::stdout().lock(), || start.elapsed());
+    let Err(err) = host::run(&mut device, &mut stack, &mut io::stdout().lock(), || {
+        start.elapsed()
+    });
     if err.kind() == io::ErrorKind::BrokenPipe {
         return ExitCode::SUCCESS;
     }

@@ -2,12 +2,11 @@
 
 use std::io;
 
-/// A network interface that lends its buffers to the stack
+/// A network interface that receives and sends frames
 ///
-/// A device lends its own buffers instead of copying into the caller's, so
-/// a backend such as `AF_XDP` can hand out frames straight from the memory it
-/// shares with the kernel. Only receiving exists so far: sending arrives with
-/// the stack's first replies.
+/// A device lends the frames it receives instead of copying them into the
+/// caller's buffers, so a backend such as `AF_XDP` can hand out frames straight
+/// from the memory it shares with the kernel.
 pub trait Device {
     /// A received frame, lent by the device until dropped
     type RxFrame<'a>: AsRef<[u8]>
@@ -20,4 +19,11 @@ pub trait Device {
     ///
     /// Returns the error of the underlying read.
     fn receive(&mut self) -> io::Result<Self::RxFrame<'_>>;
+
+    /// Sends a frame
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of the underlying write.
+    fn send(&mut self, frame: &[u8]) -> io::Result<()>;
 }

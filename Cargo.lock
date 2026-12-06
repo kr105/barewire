@@ -13,8 +13,8 @@ dependencies = [
 name = "barewire-host"
 version = "0.1.0"
 dependencies = [
+ "barewire",
  "barewire-linux",
- "barewire-packet",
  "barewire-tap",
 ]
 

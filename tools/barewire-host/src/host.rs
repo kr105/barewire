@@ -4,12 +4,13 @@ use std::convert::Infallible;
 use std::io::{self, Write};
 use std::time::Duration;
 
+use barewire::Stack;
+use barewire::packet::ethernet::{EtherType, Frame};
+use barewire::packet::{IpProtocol, arp, icmpv4, ipv4};
 use barewire_linux::Device;
-use barewire_packet::ethernet::{EtherType, Frame};
-use barewire_packet::{IpProtocol, arp, icmpv4, ipv4};
 
-/// One line describing a received frame, prefixed with the seconds since
-/// the host started
+/// One line describing a frame, prefixed with the seconds since the host
+/// started
 ///
 /// For the protocols barewire decodes, the line ends with a summary of the
 /// payload, such as `: who-has 10.77.0.2 tell 10.77.0.1` for an ARP request
@@ -45,16 +46,27 @@ fn ipv4_summary(packet: &ipv4::Packet<&[u8]>) -> String {
     }
 }
 
-/// Prints a line for every frame the device receives
+/// Runs the stack on the device, and prints a line for every frame that
+/// arrives or leaves
 ///
-/// Runs until receiving or writing fails, and returns that error
+/// Runs until receiving, sending or printing fails, and returns that error
 pub fn run<D: Device, W: Write>(
     device: &mut D,
+    stack: &mut Stack,
     out: &mut W,
     mut clock: impl FnMut() -> Duration,
 ) -> io::Result<Infallible> {
+    let mut buffer = [0; Stack::MAX_REPLY_LEN];
     loop {
         let frame = device.receive()?;
         writeln!(out, "{}", frame_line(clock(), frame.as_ref()))?;
+        stack.receive(frame.as_ref());
+        drop(frame); // the device cannot send while it lends a frame
+
+        while let Some(len) = stack.transmit(&mut buffer) {
+            let frame = &buffer[..len];
+            device.send(frame)?;
+            writeln!(out, "{}", frame_line(clock(), frame))?;
+        }
     }
 }

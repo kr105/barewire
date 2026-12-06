@@ -8,8 +8,8 @@ license.workspace = true
 publish = false
 
 [dependencies]
+barewire = { path = "../../crates/barewire" }
 barewire-linux = { path = "../../crates/barewire-linux" }
-barewire-packet = { path = "../../crates/barewire-packet" }
 barewire-tap = { path = "../../crates/barewire-tap" }
 
 [lints]
