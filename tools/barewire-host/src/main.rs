@@ -1,13 +1,19 @@
 //! Runs barewire on a real network interface for testing
+//!
+//! Only on Linux, which has TAP devices: built elsewhere, it says so and
+//! exits
+
+// Off Linux only the stub `main` is used
+#![cfg_attr(not(target_os = "linux"), allow(dead_code, unused_imports))]
 
 use std::env;
 use std::io;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use device::tap::TapDevice;
+#[cfg(target_os = "linux")]
+use barewire_tap::TapDevice;
 
-mod device;
 mod host;
 
 const USAGE: &str = "usage: barewire-host [INTERFACE]  (default: tap0)";
@@ -52,6 +58,13 @@ fn open_hint(err: &io::Error) -> Option<&'static str> {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+fn main() -> ExitCode {
+    eprintln!("barewire-host: needs Linux, for its TAP device");
+    ExitCode::FAILURE
+}
+
+#[cfg(target_os = "linux")]
 fn main() -> ExitCode {
     let interface = match parse_args(env::args().skip(1)) {
         Ok(Command::Run { interface }) => interface,

@@ -1,0 +1,24 @@
+[package]
+name = "barewire-tap"
+description = "A Linux TAP device for barewire"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+barewire-linux = { path = "../barewire-linux" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2.191"
+
+# Not the workspace's lints: opening a TAP takes an ioctl, so `unsafe` is
+# denied rather than forbidden, and allowed only where that call is made
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "warn"

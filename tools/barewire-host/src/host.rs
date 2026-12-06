@@ -4,10 +4,9 @@ use std::convert::Infallible;
 use std::io::{self, Write};
 use std::time::Duration;
 
+use barewire_linux::Device;
 use barewire_packet::arp;
 use barewire_packet::ethernet::{EtherType, Frame};
-
-use crate::device::Device;
 
 /// One line describing a received frame, prefixed with the seconds since
 /// the host started
