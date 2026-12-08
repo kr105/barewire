@@ -3,13 +3,40 @@
 
 extern crate alloc;
 
+use core::fmt;
+
+mod counters;
+mod interface;
+mod replies;
 mod stack;
 
-pub use stack::Stack;
+pub use counters::{Counters, Drops};
+pub use interface::InterfaceConfig;
+pub use stack::{InterfaceId, Stack};
 
 /// The packet formats the stack reads and writes, re-exported so an
 /// integrator uses the same version the stack was built with
 pub use barewire_packet as packet;
+
+/// Errors returned by the stack
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    /// There is not enough memory
+    OutOfMemory,
+    /// The stack has no such interface
+    UnknownInterface,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::OutOfMemory => f.write_str("out of memory"),
+            Self::UnknownInterface => f.write_str("unknown interface"),
+        }
+    }
+}
+
+impl core::error::Error for Error {}
 
 #[cfg(test)]
 mod tests {

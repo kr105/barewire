@@ -12,8 +12,8 @@ use std::net::Ipv4Addr;
 use std::process::ExitCode;
 use std::time::Instant;
 
-use barewire::Stack;
 use barewire::packet::MacAddress;
+use barewire::{InterfaceConfig, InterfaceId, Stack};
 #[cfg(target_os = "linux")]
 use barewire_tap::TapDevice;
 
@@ -29,6 +29,9 @@ const MAC: MacAddress = MacAddress([0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
 
 /// The host's IPv4 address, in the network that `scripts/tap-up.sh` sets up
 const IP: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 2);
+
+/// How many replies can wait to be sent
+const REPLY_SLOTS: usize = 8;
 
 /// What the command line asks for
 #[derive(Debug, PartialEq)]
@@ -67,6 +70,18 @@ fn open_hint(err: &io::Error) -> Option<&'static str> {
     }
 }
 
+/// Creates the host's stack, with one interface
+fn new_stack(mtu: usize) -> Result<(Stack, InterfaceId), barewire::Error> {
+    let mut stack = Stack::new();
+    let interface = stack.add_interface(InterfaceConfig {
+        mac: MAC,
+        mtu,
+        reply_slots: REPLY_SLOTS,
+    })?;
+    stack.add_address(interface, IP)?;
+    Ok((stack, interface))
+}
+
 #[cfg(not(target_os = "linux"))]
 fn main() -> ExitCode {
     eprintln!("barewire-host: needs Linux, for its TAP device");
@@ -98,7 +113,15 @@ fn main() -> ExitCode {
         }
     };
 
-    let mut stack = match Stack::new(MAC, IP) {
+    let mtu = match device.mtu() {
+        Ok(mtu) => mtu,
+        Err(err) => {
+            eprintln!("barewire-host: cannot read the MTU of {interface}: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let (mut stack, id) = match new_stack(mtu) {
         Ok(stack) => stack,
         Err(err) => {
             eprintln!("barewire-host: cannot create the stack: {err}");
@@ -106,13 +129,18 @@ fn main() -> ExitCode {
         }
     };
 
-    eprintln!("listening on {interface} as {IP}, {MAC} (Ctrl-C to stop)");
+    eprintln!("listening on {interface} as {IP}, {MAC}, MTU {mtu} (Ctrl-C to stop)");
 
     let start = Instant::now();
 
-    let Err(err) = host::run(&mut device, &mut stack, &mut io::stdout().lock(), || {
-        start.elapsed()
-    });
+    let Err(err) = host::run(
+        &mut device,
+        mtu,
+        &mut stack,
+        id,
+        &mut io::stdout().lock(),
+        || start.elapsed(),
+    );
     if err.kind() == io::ErrorKind::BrokenPipe {
         return ExitCode::SUCCESS;
     }

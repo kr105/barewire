@@ -2,7 +2,7 @@
 // TAP devices, and the ioctl that opens them, exist only on Linux
 #![cfg(target_os = "linux")]
 
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 
@@ -30,6 +30,7 @@ const TAP_FLAGS: c_short = (libc::IFF_TAP | libc::IFF_NO_PI) as c_short;
 /// Each `read` of `/dev/net/tun` copies one frame into the device's own
 /// buffer, which is then lent to the stack, and each `write` sends one frame
 pub struct TapDevice {
+    name: String,
     file: File,
     buffer: Box<[u8]>,
 }
@@ -51,16 +52,31 @@ impl TapDevice {
     /// `CAP_NET_ADMIN`; or [`io::ErrorKind::ResourceBusy`] when another
     /// process has it open.
     pub fn open(name: &str) -> io::Result<Self> {
-        let name = interface_name(name)?;
+        let field = interface_name(name)?;
         let file = OpenOptions::new()
             .read(true)
             .write(true)
             .open(CLONE_DEVICE)?;
-        attach(&file, name)?;
+        attach(&file, field)?;
         Ok(Self {
+            name: name.to_string(),
             file,
             buffer: vec![0; BUFFER_LEN].into_boxed_slice(),
         })
+    }
+
+    /// Returns the device's MTU: the length of the longest packet it carries,
+    /// without the Ethernet header
+    ///
+    /// # Errors
+    ///
+    /// Returns the error of reading it from `/sys/class/net`, or
+    /// [`io::ErrorKind::InvalidData`] if what is there is not a number.
+    pub fn mtu(&self) -> io::Result<usize> {
+        let mtu = fs::read_to_string(format!("/sys/class/net/{}/mtu", self.name))?;
+        mtu.trim_end()
+            .parse()
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
     }
 }
 

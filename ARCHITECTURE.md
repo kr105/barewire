@@ -242,9 +242,15 @@ error codes. The exact shape of the API is not part of this guide.
 Ethernet, ARP, NDP and MLD, IPv4 and IPv6, ICMP, UDP and TCP. IPv6 stands
 level with IPv4.
 
+An address belongs to an interface. A packet for an address of another
+interface is dropped, and so is a neighbor's question about it, so the
+addresses of one network cannot be reached from another. An address that has
+to be reached through several interfaces is added to each of them.
+
 The loopback is an interface with no device and no neighbors: what it sends,
 the integrator gives back as received. Each instance has its own, for what
-the instance sends to a loopback address or to one of its own.
+the instance sends to a loopback address or to one of its own, so it alone
+takes packets for any address of its instance.
 
 Choosing addresses is configuration, and happens outside: DHCP, router
 advertisements, and checking that an address is free before it is given

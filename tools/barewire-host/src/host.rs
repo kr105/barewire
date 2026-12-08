@@ -4,9 +4,9 @@ use std::convert::Infallible;
 use std::io::{self, Write};
 use std::time::Duration;
 
-use barewire::Stack;
-use barewire::packet::ethernet::{EtherType, Frame};
+use barewire::packet::ethernet::{self, EtherType, Frame};
 use barewire::packet::{IpProtocol, arp, icmpv4, ipv4};
+use barewire::{InterfaceId, Stack};
 use barewire_linux::Device;
 
 /// One line describing a frame, prefixed with the seconds since the host
@@ -46,24 +46,26 @@ fn ipv4_summary(packet: &ipv4::Packet<&[u8]>) -> String {
     }
 }
 
-/// Runs the stack on the device, and prints a line for every frame that
-/// arrives or leaves
+/// Runs the stack on the device, whose MTU is `mtu` and which is `interface`
+/// to the stack, and prints a line for every frame that arrives or leaves
 ///
 /// Runs until receiving, sending or printing fails, and returns that error
 pub fn run<D: Device, W: Write>(
     device: &mut D,
+    mtu: usize,
     stack: &mut Stack,
+    interface: InterfaceId,
     out: &mut W,
     mut clock: impl FnMut() -> Duration,
 ) -> io::Result<Infallible> {
-    let mut buffer = [0; Stack::MAX_REPLY_LEN];
+    let mut buffer = vec![0; ethernet::HEADER_LEN + mtu];
     loop {
         let frame = device.receive()?;
         writeln!(out, "{}", frame_line(clock(), frame.as_ref()))?;
-        stack.receive(frame.as_ref());
+        stack.receive(interface, frame.as_ref());
         drop(frame); // the device cannot send while it lends a frame
 
-        while let Some(len) = stack.transmit(&mut buffer) {
+        while let Some(len) = stack.transmit(interface, &mut buffer) {
             let frame = &buffer[..len];
             device.send(frame)?;
             writeln!(out, "{}", frame_line(clock(), frame))?;
