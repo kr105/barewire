@@ -175,8 +175,9 @@ passed on reach it as input, both carried by the integrator in a way this
 guide does not fix. With one instance every frame belongs to it, and none
 of this costs anything.
 
-An application on another thread reaches its instance the same way, through
-queues the integrator owns.
+An application on another thread reaches its instance through queues the
+integrator owns, or through a lock around the instance. No call blocks, so
+the lock is never held while waiting.
 
 ## Memory and limits
 
@@ -207,9 +208,20 @@ application and the socket's buffer, or lend that buffer to be read in
 place. The instance says which sockets changed, so nobody has to ask each
 one.
 
-Blocking calls, `async`, other threads and a POSIX-like API are adapters,
-built outside the stack. The exact shape of the API is not part of this
-guide.
+The operations are those of POSIX. TCP has connect, listen, accept, read,
+write, shutdown and close; UDP has bind, connect, send and receive, with or
+without an address, and close.
+
+- **A listening socket keeps listening.** Connections wait in its queue, and
+  accepting one takes it out as a new socket.
+- **Closing does not wait.** The stack sends what is left, ends the
+  connection on its own and frees it.
+- **A socket says why its connection ended**: refused, reset, timed out.
+- **An old handle is an error**, not a panic.
+
+Blocking calls, `async`, other threads and the POSIX API itself are adapters,
+built outside the stack: they add the waiting, the file descriptors and the
+error codes. The exact shape of the API is not part of this guide.
 
 ## The protocols of a current host
 
