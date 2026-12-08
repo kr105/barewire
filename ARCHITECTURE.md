@@ -7,9 +7,7 @@ which it gets built.
 ## What barewire is
 
 A network stack, as a library, for complete machines: a heap, 64 bits,
-several cores, and network cards with several queues and offloads. Systems
-without a heap already have smoltcp; barewire is
-[the other side of that choice](#compared-to-smoltcp).
+several cores, and network cards with several queues and offloads.
 
 The same code has to serve all of these, and the list is not closed:
 
@@ -19,7 +17,7 @@ The same code has to serve all of these, and the list is not closed:
 | A traffic simulator | the formats, and one stack per simulated host | virtual time, and the links between hosts |
 | A process on a TAP interface | the stack and the Linux glue | its application |
 | A process on `AF_XDP` | the stack, one per queue, and the Linux glue | its application |
-| A bare-metal operating system | the stack, one per core | drivers, a clock, scheduling, system calls |
+| A bare-metal operating system | the stack, one or one per core | drivers, a clock, scheduling, system calls |
 
 A decision is good when it holds for every row.
 
@@ -48,14 +46,15 @@ system writes its own. Glue is the only place for `std`, system calls and
 |---|---|---|
 | `barewire-packet` | the packet formats | `core` |
 | `barewire` | the stack | `core` and `alloc` |
+| `barewire-dhcp` | a DHCP client | `core` and `alloc` |
 | `barewire-linux` | what the Linux glue shares | `std` |
 | `barewire-tap` | the glue for TAP | `std` |
 | `barewire-xdp` | the glue for `AF_XDP` | `std` |
 
 A crate depends only on crates above it in the table. The stack re-exports
 the packet formats, so an integrator uses the version the stack was built
-with. `unsafe` is forbidden in the packet formats and the stack; a glue
-crate allows it only where a system call has no safe wrapper.
+with. `unsafe` is forbidden in the packet formats, the stack and the DHCP
+client; a glue crate allows it only where a system call has no safe wrapper.
 
 ## The stack does no I/O
 
@@ -66,7 +65,7 @@ owns the loop and hands it everything.
 | In | Out |
 |---|---|
 | received frames, the interface of each, and whether another instance passed it on | frames to send, per interface |
-| the current time, a monotonic value | the time it next needs to be called |
+| the current time, a monotonic value | the time it next needs to be called, and whether there is something to send |
 | a secret random seed, when it is created | which sockets changed |
 | socket operations | counters |
 | configuration | for each received frame, whether it belongs here, to another instance or to all |
@@ -87,8 +86,9 @@ What follows:
 - **Any source of frames fits**, because the stack knows none of them.
 - **What the stack does not handle stays possible.** The integrator sees
   every frame before the stack and can send its own, so a protocol the
-  stack does not handle, such as DHCP or LLDP, is an application of the
-  integrator, built on the packet formats.
+  stack does not handle, such as LLDP, is an application of the integrator,
+  built on the packet formats. DHCP is one too, but almost every host needs
+  it, so barewire ships a client. It does no I/O either.
 
 ## Frames are lent
 
@@ -132,6 +132,9 @@ wait(stack.next_deadline(), &device);
   go out when the device has room. So the loop works in batches: receive
   several, send several, tell the card once. Each turn handles a bounded
   number, so neither side starves the other.
+- **Nothing happens between turns.** One is due when a frame arrives, when
+  the time the stack gave comes, when a full device has room again, and
+  after using a socket, if the stack says there is something to send.
 - **A reply that belongs to no connection waits in a slot.** An ARP reply,
   an echo reply, an ICMP error or a reset needs bytes of the frame that
   asked for it, so it is written whole while that frame is lent, into one
@@ -204,13 +207,16 @@ the lock is never held while waiting.
 
 A socket is a handle into its instance. Its operations are plain calls on
 the instance's thread and never block: they move data between the
-application and the socket's buffer, or lend that buffer to be read in
-place. The instance says which sockets changed, so nobody has to ask each
-one.
+application and the socket's buffer, or lend that buffer to be read or
+written in place. An operation that cannot be done yet says so, and the
+instance says which sockets changed, so the application knows when to try
+again without asking each one.
 
 The operations are those of POSIX. TCP has connect, listen, accept, read,
 write, shutdown and close; UDP has bind, connect, send and receive, with or
-without an address, and close.
+without an address, and close. ICMP has an echo socket, which sends pings and
+receives their replies: doing it outside would take the stack's routes and
+neighbors.
 
 - **A listening socket keeps listening.** Connections wait in its queue, and
   accepting one takes it out as a new socket.
@@ -227,6 +233,10 @@ error codes. The exact shape of the API is not part of this guide.
 
 Ethernet, ARP, NDP and MLD, IPv4 and IPv6, ICMP, UDP and TCP. IPv6 stands
 level with IPv4.
+
+The loopback is an interface with no device and no neighbors: what it sends,
+the integrator gives back as received. Each instance has its own, for what
+the instance sends to a loopback address or to one of its own.
 
 Choosing addresses is configuration, and happens outside: DHCP, router
 advertisements, and checking that an address is free before it is given
@@ -256,7 +266,8 @@ faster, and current hosts already do, belongs.
 
 ## Not goals
 
-- Microcontrollers and systems without a heap.
+- Microcontrollers and systems without a heap, which
+  [smoltcp](https://github.com/smoltcp-rs/smoltcp) already serves.
 - Forwarding between interfaces, as a router or a bridge does. Not for now.
 - Links other than Ethernet.
 - The POSIX sockets API (`socket`, `recv`, file descriptors) in the stack
@@ -264,21 +275,4 @@ faster, and current hosts already do, belongs.
   outside the stack can offer it.
 - Frames spread over several buffers, or that outlive the call that lends
   them.
-- Protocols offered as separate pieces.
-
-## Compared to smoltcp
-
-smoltcp is the closest stack, and the right one where there is no heap. Its
-README describes it as "designed for bare-metal, real-time systems", with
-"simplicity and robustness" as goals. barewire takes the other side of each
-choice. The smoltcp column is the code of its `main` branch in December
-2026.
-
-| | smoltcp | barewire |
-|---|---|---|
-| Machine | bare-metal, real-time; needs no heap | a heap, 64 bits, several cores |
-| Limits | fixed when compiling: 8 neighbors and 2 routes by default | set while running |
-| The device | driven by the stack, inside `poll` | never touched by the stack |
-| Finding a TCP socket | asks each socket in turn | a hash lookup |
-| Several cores | not addressed | an instance per core |
-| TCP | sends selective acknowledgements but ignores those it receives; timestamps off by default, and not used to measure round trips | what current servers use |
+- The stack's protocols offered as separate pieces.
