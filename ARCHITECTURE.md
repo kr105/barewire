@@ -113,10 +113,11 @@ wait(stack.next_deadline(), &device);
 ```
 
 - **Headers are read and written in place.**
-- **Data is copied once in each direction**, at the socket: on the way in,
-  from the frame to the socket's buffer; on the way out, from the socket's
-  buffer to a buffer the device lends. It is the copy an operating system
-  makes between the kernel and a process. In exchange no layer has to know a
+- **The stack copies data once in each direction**, at the socket: on the
+  way in, from the frame to the socket's buffer; on the way out, from the
+  socket's buffer to a buffer the device lends. An application that uses the
+  socket's buffer in place adds no copy; an operating system adds one,
+  between that buffer and the process. In exchange no layer has to know a
   buffer type, nothing is owned by two parties, and a slow application
   cannot hold the card's buffers.
 - **TCP rebuilds segments from the socket's buffer**, where data stays until
@@ -188,12 +189,18 @@ the lock is never held while waiting.
   reserved when it is created and freed when it closes. Nothing is reserved
   per packet: a datagram being reassembled is an entry of its own table,
   and replies wait in slots reserved with their interface.
+- **A socket's buffers take memory only while they hold data.** They start
+  empty, grow up to the socket's limit, and give the memory back when the
+  data is read or acknowledged, so an idle connection costs only its state.
+  The memory comes in blocks that the instance keeps to use again, so this
+  does not reach the heap with every packet either.
 - **Lookups do not grow with the tables.** Finding a connection or a
   neighbor is a hash lookup, and a timer costs the same with ten connections
   or a million.
 - **Everything has a limit**, set while running and changeable: every table,
-  every queue, and each socket on its own, so a slow one cannot take from
-  the rest. Past a limit the stack refuses or drops, as early as it can.
+  every queue, each socket on its own, so a slow one cannot take from the
+  rest, and the buffers of all the sockets together. Past a limit the stack
+  refuses or drops, as early as it can.
 - **Every drop is counted.**
 - **Running out of memory is an error, not an abort.** A reservation that
   fails is handled as a limit reached: the operation is refused, or the
@@ -210,13 +217,14 @@ the instance's thread and never block: they move data between the
 application and the socket's buffer, or lend that buffer to be read or
 written in place. An operation that cannot be done yet says so, and the
 instance says which sockets changed, so the application knows when to try
-again without asking each one.
+again without asking each one. A socket can also be asked what it is ready
+for.
 
-The operations are those of POSIX. TCP has connect, listen, accept, read,
-write, shutdown and close; UDP has bind, connect, send and receive, with or
-without an address, and close. ICMP has an echo socket, which sends pings and
-receives their replies: doing it outside would take the stack's routes and
-neighbors.
+The operations do what they do in POSIX, so an adapter can offer the POSIX
+API with little work. TCP has connect, listen, accept, read, write, shutdown
+and close; UDP has bind, connect, send and receive, with or without an
+address, and close. ICMP has an echo socket, which sends pings and receives
+their replies: doing it outside would take the stack's routes and neighbors.
 
 - **A listening socket keeps listening.** Connections wait in its queue, and
   accepting one takes it out as a new socket.
@@ -257,7 +265,9 @@ faster, and current hosts already do, belongs.
 - **A flood of connection requests costs no memory.** When half-open
   connections reach their limit, the stack answers with a SYN cookie made
   from its seed instead of remembering the request. A connection born
-  that way has no window scaling or selective acknowledgements.
+  that way has window scaling and selective acknowledgements only if the
+  peer uses timestamps: the stack writes in its own what the peer offered,
+  and the peer sends it back.
 - **The seed keeps the stack unpredictable**: initial sequence numbers,
   ephemeral ports, and the hashes of its tables, so nobody can pick
   addresses that collide.
