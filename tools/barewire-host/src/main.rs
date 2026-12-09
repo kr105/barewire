@@ -10,7 +10,7 @@ use std::env;
 use std::io;
 use std::net::Ipv4Addr;
 use std::process::ExitCode;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use barewire::packet::MacAddress;
 use barewire::{InterfaceConfig, InterfaceId, Stack};
@@ -30,8 +30,17 @@ const MAC: MacAddress = MacAddress([0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
 /// The host's IPv4 address, in the network that `scripts/tap-up.sh` sets up
 const IP: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 2);
 
+/// How many bits of the address are the ones of its network
+const PREFIX_LEN: u8 = 24;
+
 /// How many replies can wait to be sent
 const REPLY_SLOTS: usize = 8;
+
+/// How many neighbors the host remembers
+const MAX_NEIGHBORS: usize = 256;
+
+/// How long the host uses a neighbor without confirming its MAC address again
+const CONFIRM_NEIGHBORS_AFTER: Duration = Duration::from_secs(30);
 
 /// What the command line asks for
 #[derive(Debug, PartialEq)]
@@ -71,14 +80,16 @@ fn open_hint(err: &io::Error) -> Option<&'static str> {
 }
 
 /// Creates the host's stack, with one interface
-fn new_stack(mtu: usize) -> Result<(Stack, InterfaceId), barewire::Error> {
-    let mut stack = Stack::new();
+fn new_stack(seed: [u8; 16], mtu: usize) -> Result<(Stack, InterfaceId), barewire::Error> {
+    let mut stack = Stack::new(seed);
     let interface = stack.add_interface(InterfaceConfig {
         mac: MAC,
         mtu,
         reply_slots: REPLY_SLOTS,
+        max_neighbors: MAX_NEIGHBORS,
+        confirm_neighbors_after: CONFIRM_NEIGHBORS_AFTER,
     })?;
-    stack.add_address(interface, IP)?;
+    stack.add_address(interface, IP, PREFIX_LEN)?;
     Ok((stack, interface))
 }
 
@@ -121,7 +132,15 @@ fn main() -> ExitCode {
         }
     };
 
-    let (mut stack, id) = match new_stack(mtu) {
+    let seed = match barewire_linux::random_seed() {
+        Ok(seed) => seed,
+        Err(err) => {
+            eprintln!("barewire-host: cannot get a random seed: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let (mut stack, id) = match new_stack(seed, mtu) {
         Ok(stack) => stack,
         Err(err) => {
             eprintln!("barewire-host: cannot create the stack: {err}");

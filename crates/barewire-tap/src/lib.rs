@@ -4,7 +4,8 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::time::Duration;
 
 use barewire_linux::Device;
 use libc::{IFNAMSIZ, c_char, c_int, c_short};
@@ -83,9 +84,12 @@ impl TapDevice {
 impl Device for TapDevice {
     type RxFrame<'a> = &'a [u8];
 
-    fn receive(&mut self) -> io::Result<&[u8]> {
+    fn receive(&mut self, timeout: Option<Duration>) -> io::Result<Option<&[u8]>> {
+        if !wait_readable(self.file.as_fd(), timeout)? {
+            return Ok(None);
+        }
         let len = self.file.read(&mut self.buffer)?;
-        Ok(&self.buffer[..len])
+        Ok(Some(&self.buffer[..len]))
     }
 
     fn send(&mut self, frame: &[u8]) -> io::Result<()> {
@@ -140,6 +144,36 @@ fn attach(file: &File, name: [c_char; IFNAMSIZ]) -> io::Result<()> {
     require_persistent(unsafe { request.ifr_ifru.ifru_flags })
 }
 
+/// Waits until `fd` can be read, or `timeout` passes
+///
+/// Returns `false` if it cannot be read yet, because `timeout` passed or a
+/// signal interrupted the wait. A descriptor with an error can be read: reading
+/// it returns the error.
+#[allow(unsafe_code)] // poll has no safe wrapper
+fn wait_readable(fd: BorrowedFd<'_>, timeout: Option<Duration>) -> io::Result<bool> {
+    // Rounded up, so that it does not wake up before `timeout` passes
+    let millis = match timeout {
+        Some(timeout) => timeout.as_nanos().div_ceil(1_000_000).try_into(),
+        None => Ok(-1), // forever
+    };
+    let mut request = libc::pollfd {
+        fd: fd.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: the descriptor stays open for the whole call, since it is
+    // borrowed, and poll reads and writes back one `pollfd`, which `request` is
+    let ready = unsafe { libc::poll(&raw mut request, 1, millis.unwrap_or(c_int::MAX)) };
+    if ready < 0 {
+        let err = io::Error::last_os_error();
+        return match err.kind() {
+            io::ErrorKind::Interrupted => Ok(false),
+            _ => Err(err),
+        };
+    }
+    Ok(ready > 0)
+}
+
 /// Refuses a device that is not persistent, given its flags as `TUNGETIFF`
 /// returns them
 ///
@@ -161,6 +195,9 @@ fn require_persistent(flags: c_short) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::os::unix::net::UnixStream;
+    use std::time::Instant;
 
     fn bytes(name: [libc::c_char; libc::IFNAMSIZ]) -> [u8; libc::IFNAMSIZ] {
         name.map(|c| c.to_ne_bytes()[0])
@@ -209,5 +246,16 @@ mod tests {
     fn device_just_created_is_refused() {
         let err = require_persistent(TAP_FLAGS).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn waits_no_longer_than_the_timeout() {
+        let (mut a, b) = UnixStream::pair().unwrap(); // any descriptor will do
+        let timeout = Duration::from_micros(20_500);
+        let start = Instant::now();
+        assert!(!wait_readable(b.as_fd(), Some(timeout)).unwrap());
+        assert!(start.elapsed() >= timeout); // waking up early, the host would spin
+        a.write_all(b"x").unwrap();
+        assert!(wait_readable(b.as_fd(), None).unwrap());
     }
 }

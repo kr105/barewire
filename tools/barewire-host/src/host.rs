@@ -60,12 +60,15 @@ pub fn run<D: Device, W: Write>(
 ) -> io::Result<Infallible> {
     let mut buffer = vec![0; ethernet::HEADER_LEN + mtu];
     loop {
-        let frame = device.receive()?;
-        writeln!(out, "{}", frame_line(clock(), frame.as_ref()))?;
-        stack.receive(interface, frame.as_ref());
-        drop(frame); // the device cannot send while it lends a frame
+        let deadline = stack.next_deadline();
+        let timeout = deadline.map(|deadline| deadline.saturating_sub(clock()));
+        if let Some(frame) = device.receive(timeout)? {
+            let now = clock();
+            writeln!(out, "{}", frame_line(now, frame.as_ref()))?;
+            stack.receive(now, interface, frame.as_ref());
+        }
 
-        while let Some(len) = stack.transmit(interface, &mut buffer) {
+        while let Some(len) = stack.transmit(clock(), interface, &mut buffer) {
             let frame = &buffer[..len];
             device.send(frame)?;
             writeln!(out, "{}", frame_line(clock(), frame))?;

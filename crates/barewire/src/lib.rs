@@ -7,6 +7,7 @@ use core::fmt;
 
 mod counters;
 mod interface;
+mod neighbors;
 mod replies;
 mod stack;
 
@@ -25,6 +26,8 @@ pub enum Error {
     OutOfMemory,
     /// The stack has no such interface
     UnknownInterface,
+    /// The prefix is longer than the address
+    InvalidPrefix,
 }
 
 impl fmt::Display for Error {
@@ -32,6 +35,7 @@ impl fmt::Display for Error {
         match self {
             Self::OutOfMemory => f.write_str("out of memory"),
             Self::UnknownInterface => f.write_str("unknown interface"),
+            Self::InvalidPrefix => f.write_str("invalid prefix"),
         }
     }
 }

@@ -2,20 +2,18 @@
 
 use alloc::vec::Vec;
 use core::net::Ipv4Addr;
+use core::time::Duration;
 
-use barewire_packet::arp::{self, Operation};
+use barewire_packet::MacAddress;
 use barewire_packet::ethernet::{self, EtherType, Frame};
-use barewire_packet::icmpv4::{self, MessageType};
-use barewire_packet::{IpProtocol, MacAddress, ipv4};
 
 use crate::Error;
 use crate::counters::{Counters, DropReason};
+use crate::neighbors::{Neighbors, Seed};
 use crate::replies::Replies;
 
-/// The TTL of the packets the stack sends: the default that IANA recommends,
-/// in the IP Time to Live Parameter list of its Internet Protocol Version 4
-/// (IPv4) Parameters registry
-const TTL: u8 = 64;
+mod arp;
+mod ipv4;
 
 /// How an interface is configured
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,6 +26,12 @@ pub struct InterfaceConfig {
     ///
     /// Each takes the memory of the longest frame, whatever its length.
     pub reply_slots: usize,
+    /// How many neighbors it remembers at most
+    pub max_neighbors: usize,
+    /// How long it uses a neighbor without confirming its MAC address again
+    ///
+    /// At least a second. RFC 1122, section 2.3.2.1, suggests a minute or less.
+    pub confirm_neighbors_after: Duration,
 }
 
 impl InterfaceConfig {
@@ -41,31 +45,74 @@ impl InterfaceConfig {
     }
 }
 
+/// An address of an interface, and the network it is in
+struct Address {
+    ip: Ipv4Addr,
+    /// How many bits, from the first, are the ones of the network
+    prefix_len: u8,
+}
+
+impl Address {
+    /// Creates an address, checking its prefix
+    fn new(ip: Ipv4Addr, prefix_len: u8) -> Result<Self, Error> {
+        if prefix_len > 32 {
+            return Err(Error::InvalidPrefix);
+        }
+        Ok(Self { ip, prefix_len })
+    }
+
+    /// Returns the mask of the network: a one in each of its bits
+    fn mask(&self) -> u32 {
+        let host_bits = 32 - u32::from(self.prefix_len);
+        u32::MAX.checked_shl(host_bits).unwrap_or(0) // a shift by 32 would overflow
+    }
+
+    /// Returns `true` if `ip` is in the network
+    fn is_neighbor(&self, ip: Ipv4Addr) -> bool {
+        (self.ip.to_bits() ^ ip.to_bits()) & self.mask() == 0
+    }
+
+    /// Returns `true` if `ip` is the first or the last of the network, which
+    /// no host can have (RFC 1122, section 3.2.1.3)
+    ///
+    /// In a network of two addresses, both are of hosts (RFC 3021), and so is
+    /// the only one in a network of one.
+    fn is_reserved(&self, ip: Ipv4Addr) -> bool {
+        let host = ip.to_bits() & !self.mask();
+        self.prefix_len < 31 && self.is_neighbor(ip) && (host == 0 || host == !self.mask())
+    }
+}
+
 /// An interface, through which the stack receives and sends frames
 pub(crate) struct Interface {
     config: InterfaceConfig,
-    addresses: Vec<Ipv4Addr>,
+    addresses: Vec<Address>,
+    neighbors: Neighbors,
     replies: Replies,
     counters: Counters,
 }
 
 impl Interface {
     /// Creates an interface without addresses
-    pub(crate) fn new(config: InterfaceConfig) -> Result<Self, Error> {
+    pub(crate) fn new(config: InterfaceConfig, seed: Seed) -> Result<Self, Error> {
         Ok(Self {
             config,
             addresses: Vec::new(),
+            neighbors: Neighbors::new(config.max_neighbors, config.confirm_neighbors_after, seed),
             replies: config.reserve_replies()?,
             counters: Counters::default(),
         })
     }
 
-    /// Changes the configuration, and drops the replies that wait
+    /// Changes the configuration, drops the replies that wait, and forgets the
+    /// neighbors that no longer fit
     pub(crate) fn configure(&mut self, config: InterfaceConfig) -> Result<(), Error> {
         let replies = config.reserve_replies()?;
         let waiting = self.replies.waiting() as u64;
         self.counters.count_drops(DropReason::Reconfigured, waiting);
         self.replies = replies;
+        self.neighbors
+            .configure(config.max_neighbors, config.confirm_neighbors_after);
         self.config = config;
         Ok(())
     }
@@ -75,34 +122,60 @@ impl Interface {
         &self.counters
     }
 
-    /// Adds an address, unless the interface already has it
-    pub(crate) fn add_address(&mut self, ip: Ipv4Addr) -> Result<(), Error> {
-        if !self.addresses.contains(&ip) {
-            self.addresses
-                .try_reserve_exact(1)
-                .map_err(|_| Error::OutOfMemory)?;
-            self.addresses.push(ip);
+    /// Adds an address, or changes its prefix if the interface already has it
+    pub(crate) fn add_address(&mut self, ip: Ipv4Addr, prefix_len: u8) -> Result<(), Error> {
+        let new = Address::new(ip, prefix_len)?;
+        if let Some(address) = self.addresses.iter_mut().find(|address| address.ip == ip) {
+            *address = new;
+            return Ok(());
         }
+        self.addresses
+            .try_reserve_exact(1)
+            .map_err(|_| Error::OutOfMemory)?;
+        self.addresses.push(new);
         Ok(())
     }
 
     /// Removes an address, if the interface has it
     pub(crate) fn remove_address(&mut self, ip: Ipv4Addr) {
-        self.addresses.retain(|&address| address != ip);
+        self.addresses.retain(|address| address.ip != ip);
+    }
+
+    /// Returns `true` if the interface has an address
+    fn has_address(&self, ip: Ipv4Addr) -> bool {
+        self.addresses.iter().any(|address| address.ip == ip)
+    }
+
+    /// Returns the interface's address in the same network as `ip`, if any
+    fn address_for(&self, ip: Ipv4Addr) -> Option<Ipv4Addr> {
+        let address = self
+            .addresses
+            .iter()
+            .find(|address| address.is_neighbor(ip));
+        address.map(|address| address.ip)
+    }
+
+    /// Returns `true` if a packet can come from `ip` (RFC 1122, section
+    /// 3.2.1.3)
+    fn is_valid_source(&self, ip: Ipv4Addr) -> bool {
+        let is_special =
+            ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast() || ip.is_loopback();
+        let is_ours_or_reserved = |address: &Address| address.ip == ip || address.is_reserved(ip);
+        !is_special && !self.addresses.iter().any(is_ours_or_reserved)
     }
 
     /// Handles a frame that arrived
-    pub(crate) fn receive(&mut self, frame: &[u8]) {
+    pub(crate) fn receive(&mut self, now: Duration, frame: &[u8]) {
         self.counters.received += 1;
-        if let Err(reason) = self.handle(frame) {
+        if let Err(reason) = self.handle(now, frame) {
             self.counters.count_drops(reason, 1);
         }
     }
 
     /// Writes the next frame to send at the start of `buffer`, and returns its
     /// length
-    pub(crate) fn transmit(&mut self, buffer: &mut [u8]) -> Option<usize> {
-        while let Some(result) = self.replies.send(buffer) {
+    pub(crate) fn transmit(&mut self, now: Duration, buffer: &mut [u8]) -> Option<usize> {
+        while let Some(result) = self.next_frame(now, buffer) {
             match result {
                 Ok(len) => {
                     self.counters.sent += 1;
@@ -114,130 +187,72 @@ impl Interface {
         None
     }
 
+    /// Writes the next frame to send, or returns why it is dropped: first the
+    /// replies, then the ARP requests
+    fn next_frame(
+        &mut self,
+        now: Duration,
+        buffer: &mut [u8],
+    ) -> Option<Result<usize, DropReason>> {
+        self.replies
+            .send(buffer)
+            .or_else(|| self.send_arp_request(now, buffer))
+    }
+
+    /// Returns when `transmit` has something to send, even if nothing arrives
+    pub(crate) fn next_deadline(&self) -> Option<Duration> {
+        if self.replies.waiting() > 0 {
+            return Some(Duration::ZERO); // now
+        }
+        self.neighbors.next_deadline()
+    }
+
     /// Handles a frame, or returns why it is dropped
-    fn handle(&mut self, frame: &[u8]) -> Result<(), DropReason> {
+    fn handle(&mut self, now: Duration, frame: &[u8]) -> Result<(), DropReason> {
         let frame = Frame::new(frame)?;
-        match frame.ethertype() {
-            EtherType::ARP => self.handle_arp(&frame),
-            EtherType::IPV4 => self.handle_ipv4(&frame),
-            _ => Err(DropReason::Unsupported),
-        }
-    }
-
-    /// Answers an ARP request for one of the interface's addresses
-    fn handle_arp(&mut self, frame: &Frame<&[u8]>) -> Result<(), DropReason> {
-        if frame.destination() != self.config.mac && !frame.destination().is_broadcast() {
-            return Err(DropReason::NotForUs);
-        }
-        let request = arp::Packet::new(frame.payload())?;
-        if !request.is_ethernet_ipv4() || request.operation() != Operation::REQUEST {
-            return Err(DropReason::Unsupported);
-        }
-        if !self.addresses.contains(&request.target_ip()) {
-            return Err(DropReason::NotForUs);
-        }
-
-        let mac = self.config.mac;
-        let payload = self.add_reply(request.sender_mac(), EtherType::ARP, arp::LEN)?;
-        let mut reply = arp::Packet::new(payload)?;
-        reply.set_ethernet_ipv4();
-        reply.set_operation(Operation::REPLY);
-        reply.set_sender_mac(mac);
-        reply.set_sender_ip(request.target_ip());
-        reply.set_target_mac(request.sender_mac());
-        reply.set_target_ip(request.sender_ip());
-        Ok(())
-    }
-
-    /// Handles an IPv4 packet, if it is a whole one for one of the interface's
-    /// addresses
-    fn handle_ipv4(&mut self, frame: &Frame<&[u8]>) -> Result<(), DropReason> {
-        // A packet for one host does not travel in a broadcast (RFC 1122,
-        // section 3.3.6)
-        if frame.destination() != self.config.mac {
-            return Err(DropReason::NotForUs);
-        }
-        let packet = ipv4::Packet::new(frame.payload())?;
-        if !packet.verify_checksum() {
-            return Err(DropReason::BadChecksum);
-        }
-        if !self.addresses.contains(&packet.destination()) {
-            return Err(DropReason::NotForUs);
-        }
-        if !is_valid_source(packet.source()) {
+        if frame.source().is_multicast() {
             return Err(DropReason::BadSource);
         }
-        if packet.more_fragments() || packet.fragment_offset() != 0 {
-            return Err(DropReason::Unsupported);
-        }
-        match packet.protocol() {
-            IpProtocol::ICMP => self.handle_icmpv4(frame.source(), &packet),
+        match frame.ethertype() {
+            EtherType::ARP => self.handle_arp(now, &frame),
+            EtherType::IPV4 => self.handle_ipv4(now, &frame),
             _ => Err(DropReason::Unsupported),
         }
-    }
-
-    /// Answers a ping that came from `source`
-    fn handle_icmpv4(
-        &mut self,
-        source: MacAddress,
-        packet: &ipv4::Packet<&[u8]>,
-    ) -> Result<(), DropReason> {
-        let request = icmpv4::Message::new(packet.payload())?;
-        if !request.verify_checksum() {
-            return Err(DropReason::BadChecksum);
-        }
-        if request.message_type() != MessageType::ECHO_REQUEST {
-            return Err(DropReason::Unsupported);
-        }
-
-        let len = ipv4::MIN_HEADER_LEN + packet.payload().len();
-        let payload = self.add_reply(source, EtherType::IPV4, len)?;
-        let mut reply = ipv4::Packet::init(payload)?;
-        // A packet that is never fragmented needs no identification (RFC 6864)
-        reply.set_dont_fragment(true);
-        reply.set_ttl(TTL);
-        reply.set_protocol(IpProtocol::ICMP);
-        reply.set_source(packet.destination());
-        reply.set_destination(packet.source());
-        reply.fill_checksum();
-        reply.payload_mut().copy_from_slice(packet.payload());
-
-        let mut message = icmpv4::Message::new(reply.payload_mut())?;
-        message.set_message_type(MessageType::ECHO_REPLY);
-        message.fill_checksum();
-        Ok(())
     }
 
     /// Adds a reply to the ones that wait, and returns its payload, to be
     /// written
     ///
-    /// Adds nothing if the reply is not for one host, is longer than the MTU,
-    /// or has no slot to wait in.
+    /// Adds nothing if the reply is longer than the MTU, or has no slot to wait
+    /// in.
     fn add_reply(
         &mut self,
         destination: MacAddress,
         ethertype: EtherType,
         payload_len: usize,
     ) -> Result<&mut [u8], DropReason> {
-        if !destination.is_unicast() {
-            return Err(DropReason::BadSource);
-        }
         if payload_len > self.config.mtu {
             return Err(DropReason::ReplyTooLong);
         }
-        let bytes = self
+        let frame = self
             .replies
             .add(ethernet::HEADER_LEN + payload_len)
             .ok_or(DropReason::NoReplySlot)?;
-        let mut frame = Frame::new(bytes)?;
-        frame.set_destination(destination);
-        frame.set_source(self.config.mac);
-        frame.set_ethertype(ethertype);
-        Ok(&mut frame.into_inner()[ethernet::HEADER_LEN..])
+        write_header(frame, destination, self.config.mac, ethertype)?;
+        Ok(&mut frame[ethernet::HEADER_LEN..])
     }
 }
 
-/// Returns `true` if a packet can come from `ip` (RFC 1122, section 3.2.1.3)
-fn is_valid_source(ip: Ipv4Addr) -> bool {
-    !(ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast() || ip.is_loopback())
+/// Writes the Ethernet header of a frame
+fn write_header(
+    frame: &mut [u8],
+    destination: MacAddress,
+    source: MacAddress,
+    ethertype: EtherType,
+) -> Result<(), DropReason> {
+    let mut frame = Frame::new(frame)?;
+    frame.set_destination(destination);
+    frame.set_source(source);
+    frame.set_ethertype(ethertype);
+    Ok(())
 }

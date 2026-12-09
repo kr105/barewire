@@ -20,12 +20,14 @@ pub struct Drops {
     pub malformed: u64,
     /// Received, but with a checksum that does not match
     pub bad_checksum: u64,
-    /// Received, but from an address that no host can have
+    /// Received, but from an address that its sender cannot have
     pub bad_source: u64,
     /// Received, but for a MAC or IP address that the interface does not have
     pub not_for_us: u64,
     /// Received, but of a protocol or a kind that the stack does not handle
     pub unsupported: u64,
+    /// Not answered, because the MAC address to reply to was not known
+    pub unknown_neighbor: u64,
     /// Not answered, because the reply is longer than the MTU
     pub reply_too_long: u64,
     /// Not answered, because the reply had no slot to wait in
@@ -45,6 +47,7 @@ pub(crate) enum DropReason {
     BadSource,
     NotForUs,
     Unsupported,
+    UnknownNeighbor,
     ReplyTooLong,
     NoReplySlot,
     BufferTooShort,
@@ -68,6 +71,7 @@ impl Counters {
             DropReason::BadSource => &mut drops.bad_source,
             DropReason::NotForUs => &mut drops.not_for_us,
             DropReason::Unsupported => &mut drops.unsupported,
+            DropReason::UnknownNeighbor => &mut drops.unknown_neighbor,
             DropReason::ReplyTooLong => &mut drops.reply_too_long,
             DropReason::NoReplySlot => &mut drops.no_reply_slot,
             DropReason::BufferTooShort => &mut drops.buffer_too_short,

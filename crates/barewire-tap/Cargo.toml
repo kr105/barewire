@@ -13,8 +13,9 @@ barewire-linux = { path = "../barewire-linux" }
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "0.2.191"
 
-# Not the workspace's lints: opening a TAP takes an ioctl, so `unsafe` is
-# denied rather than forbidden, and allowed only where that call is made
+# Not the workspace's lints: opening a TAP and waiting for it take system calls
+# with no safe wrapper, so `unsafe` is denied rather than forbidden, and allowed
+# only where they are made
 [lints.rust]
 unsafe_code = "deny"
 missing_docs = "warn"

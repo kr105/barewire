@@ -1,6 +1,7 @@
 //! Network devices the stack sends and receives frames through
 
 use std::io;
+use std::time::Duration;
 
 /// A network interface that receives and sends frames
 ///
@@ -13,12 +14,15 @@ pub trait Device {
     where
         Self: 'a;
 
-    /// Blocks until a frame arrives
+    /// Blocks until a frame arrives, or `timeout` passes
+    ///
+    /// Returns `None` if no frame arrived. Without a `timeout` it waits for as
+    /// long as it takes, but a signal can still interrupt the wait.
     ///
     /// # Errors
     ///
-    /// Returns the error of the underlying read.
-    fn receive(&mut self) -> io::Result<Self::RxFrame<'_>>;
+    /// Returns the error of the underlying wait or read.
+    fn receive(&mut self, timeout: Option<Duration>) -> io::Result<Option<Self::RxFrame<'_>>>;
 
     /// Sends a frame
     ///
