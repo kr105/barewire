@@ -69,7 +69,8 @@ impl Stack {
         Ok(id)
     }
 
-    /// Changes the configuration of an interface, which keeps its addresses
+    /// Changes the configuration of an interface, which keeps its addresses and
+    /// its gateway
     ///
     /// The replies that wait to be sent are dropped: they were written with the
     /// configuration it had. The neighbors that no longer fit are forgotten.
@@ -119,6 +120,20 @@ impl Stack {
     /// Returns [`Error::UnknownInterface`] if the stack has no such interface.
     pub fn remove_address(&mut self, id: InterfaceId, ip: Ipv4Addr) -> Result<(), Error> {
         self.interface_mut(id)?.remove_address(ip);
+        Ok(())
+    }
+
+    /// Sets the gateway of an interface, through which its packets reach other
+    /// networks, or removes it with `None` (RFC 1122, section 3.3.1.2)
+    ///
+    /// The gateway is only used while it can be a neighbor: a host in one of the
+    /// interface's networks.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::UnknownInterface`] if the stack has no such interface.
+    pub fn set_gateway(&mut self, id: InterfaceId, gateway: Option<Ipv4Addr>) -> Result<(), Error> {
+        self.interface_mut(id)?.set_gateway(gateway);
         Ok(())
     }
 
@@ -434,7 +449,7 @@ mod tests {
         }
 
         #[rustfmt::skip]
-        let packet_cases: [(Edit<Drops>, PacketEdit); 12] = [
+        let packet_cases: [(Edit<Drops>, PacketEdit); 13] = [
             (|drops| drops.not_for_us = 1, |packet| packet.set_destination(Ipv4Addr::new(10, 77, 0, 255))),
             (|drops| drops.bad_source = 1, |packet| packet.set_source(Ipv4Addr::UNSPECIFIED)),
             (|drops| drops.bad_source = 1, |packet| packet.set_source(Ipv4Addr::BROADCAST)),
@@ -443,6 +458,7 @@ mod tests {
             (|drops| drops.bad_source = 1, |packet| packet.set_source(IP)),
             (|drops| drops.bad_source = 1, |packet| packet.set_source(Ipv4Addr::new(10, 77, 0, 0))),
             (|drops| drops.bad_source = 1, |packet| packet.set_source(Ipv4Addr::new(10, 77, 0, 255))),
+            (|drops| drops.no_route = 1, |packet| packet.set_source(Ipv4Addr::new(192, 0, 2, 1))), // without a gateway
             (|drops| drops.unsupported = 1, |packet| packet.set_more_fragments(true)),
             (|drops| drops.unsupported = 1, |packet| packet.set_fragment_offset(8)),
             (|drops| drops.unsupported = 1, |packet| packet.set_protocol(IpProtocol::UDP)),
@@ -847,17 +863,72 @@ mod tests {
             (32, next, false),
         ] {
             stack.add_address(interface, IP, prefix_len).unwrap();
-            stack.receive(Duration::ZERO, interface, &ping_from(ip));
-            // without routes, only a neighbor is asked for before replying
-            let sent = transmit(&mut stack, interface).unwrap();
-            let is_ask = sent[12..14] == [0x08, 0x06];
-            assert_eq!(is_ask, is_neighbor, "/{prefix_len}");
+            let received = stack.receive(Duration::ZERO, interface, &ping_from(ip));
+            // without a gateway, only a neighbor is answered, once it is asked for
+            let reason = if is_neighbor {
+                DropReason::UnknownNeighbor
+            } else {
+                DropReason::NoRoute
+            };
+            assert_eq!(received, Received::Dropped(reason), "/{prefix_len}");
+            let sent = transmit(&mut stack, interface);
+            assert_eq!(sent.is_some(), is_neighbor, "/{prefix_len}");
         }
 
         assert_eq!(
             stack.add_address(interface, IP, 33),
             Err(Error::InvalidPrefix)
         );
+    }
+
+    #[test]
+    fn sends_to_other_networks_through_the_gateway() {
+        let far = Ipv4Addr::new(192, 0, 2, 1);
+        let (mut stack, interface) = stack_with_peer(CONFIG);
+        let ping = |stack: &mut Stack, ip| {
+            let mut frame = ping_from(ip);
+            frame[6..12].copy_from_slice(&[0x02, 0, 0, 0, 0, 0x0f]); // not the gateway's MAC
+            stack.receive(Duration::ZERO, interface, &frame)
+        };
+        let no_route = Received::Dropped(DropReason::NoRoute);
+
+        // without a gateway, only the network is reached
+        assert_eq!(ping(&mut stack, far), no_route);
+        assert_eq!(transmit(&mut stack, interface), None);
+
+        // through the peer
+        stack.set_gateway(interface, Some(PEER_IP)).unwrap();
+        assert_eq!(ping(&mut stack, far), Received::Handled);
+        let reply = transmit(&mut stack, interface).unwrap();
+        assert_eq!(reply[..6], PEER_MAC.0);
+        assert_eq!(reply[30..34], far.octets());
+
+        // a gateway that it does not know yet is asked for
+        let gateway = Ipv4Addr::new(10, 77, 0, 254);
+        stack.set_gateway(interface, Some(gateway)).unwrap();
+        let unknown = Received::Dropped(DropReason::UnknownNeighbor);
+        assert_eq!(ping(&mut stack, far), unknown);
+        assert_eq!(
+            transmit(&mut stack, interface).unwrap()[38..42],
+            gateway.octets()
+        );
+        // and a neighbor is still answered directly
+        stack.receive(Duration::ZERO, interface, &ECHO_REQUEST);
+        assert_eq!(transmit(&mut stack, interface).unwrap(), ECHO_REPLY);
+
+        // a gateway that cannot be a neighbor is no way out
+        for gateway in [
+            Ipv4Addr::new(192, 0, 2, 254), // in another network
+            IP,                            // the stack's own address
+            Ipv4Addr::new(10, 77, 0, 255), // the broadcast address
+        ] {
+            stack.set_gateway(interface, Some(gateway)).unwrap();
+            assert_eq!(ping(&mut stack, far), no_route, "{gateway}");
+            assert_eq!(transmit(&mut stack, interface), None, "{gateway}");
+        }
+
+        stack.set_gateway(interface, None).unwrap();
+        assert_eq!(ping(&mut stack, far), no_route);
     }
 
     #[test]
@@ -893,6 +964,10 @@ mod tests {
         let (mut stack, _) = new_stack(CONFIG);
         assert_eq!(
             stack.add_address(unknown, IP, 24),
+            Err(Error::UnknownInterface)
+        );
+        assert_eq!(
+            stack.set_gateway(unknown, Some(PEER_IP)),
             Err(Error::UnknownInterface)
         );
         let received = stack.receive(Duration::ZERO, unknown, &ARP_REQUEST);

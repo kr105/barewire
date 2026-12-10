@@ -4,7 +4,7 @@ use core::time::Duration;
 
 use barewire_packet::ethernet::{EtherType, Frame};
 use barewire_packet::icmpv4::{self, MessageType};
-use barewire_packet::{IpProtocol, MacAddress, ipv4};
+use barewire_packet::{IpProtocol, ipv4};
 
 use super::Interface;
 use crate::counters::DropReason;
@@ -41,16 +41,15 @@ impl Interface {
             return Err(DropReason::Unsupported);
         }
         match packet.protocol() {
-            IpProtocol::ICMP => self.handle_icmpv4(now, frame.source(), &packet),
+            IpProtocol::ICMP => self.handle_icmpv4(now, &packet),
             _ => Err(DropReason::Unsupported),
         }
     }
 
-    /// Answers a ping that came from `source`
+    /// Answers a ping
     fn handle_icmpv4(
         &mut self,
         now: Duration,
-        source: MacAddress,
         packet: &ipv4::Packet<&[u8]>,
     ) -> Result<(), DropReason> {
         let request = icmpv4::Message::new(packet.payload())?;
@@ -61,13 +60,11 @@ impl Interface {
             return Err(DropReason::Unsupported);
         }
 
-        let destination = if self.address_for(packet.source()).is_some() {
-            self.neighbors
-                .find(now, packet.source())
-                .ok_or(DropReason::UnknownNeighbor)?
-        } else {
-            source // there are no routes yet: it goes back the way it came
-        };
+        let next_hop = self.next_hop(packet.source()).ok_or(DropReason::NoRoute)?;
+        let destination = self
+            .neighbors
+            .find(now, next_hop)
+            .ok_or(DropReason::UnknownNeighbor)?;
         let len = ipv4::MIN_HEADER_LEN + packet.payload().len();
         let payload = self.add_reply(destination, EtherType::IPV4, len)?;
         let mut reply = ipv4::Packet::init(payload)?;

@@ -30,6 +30,9 @@ const MAC: MacAddress = MacAddress([0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
 /// The host's IPv4 address, in the network that `scripts/tap-up.sh` sets up
 const IP: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 2);
 
+/// The host's gateway: Linux, in the network that `scripts/tap-up.sh` sets up
+const GATEWAY: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 1);
+
 /// How many bits of the address are the ones of its network
 const PREFIX_LEN: u8 = 24;
 
@@ -90,6 +93,7 @@ fn new_stack(seed: [u8; 16], mtu: usize) -> Result<(Stack, InterfaceId), barewir
         confirm_neighbors_after: CONFIRM_NEIGHBORS_AFTER,
     })?;
     stack.add_address(interface, IP, PREFIX_LEN)?;
+    stack.set_gateway(interface, Some(GATEWAY))?;
     Ok((stack, interface))
 }
 

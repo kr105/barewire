@@ -68,7 +68,7 @@ impl Address {
     }
 
     /// Returns `true` if `ip` is in the network
-    fn is_neighbor(&self, ip: Ipv4Addr) -> bool {
+    fn contains(&self, ip: Ipv4Addr) -> bool {
         (self.ip.to_bits() ^ ip.to_bits()) & self.mask() == 0
     }
 
@@ -79,7 +79,7 @@ impl Address {
     /// the only one in a network of one.
     fn is_reserved(&self, ip: Ipv4Addr) -> bool {
         let host = ip.to_bits() & !self.mask();
-        self.prefix_len < 31 && self.is_neighbor(ip) && (host == 0 || host == !self.mask())
+        self.prefix_len < 31 && self.contains(ip) && (host == 0 || host == !self.mask())
     }
 }
 
@@ -87,6 +87,7 @@ impl Address {
 pub(crate) struct Interface {
     config: InterfaceConfig,
     addresses: Vec<Address>,
+    gateway: Option<Ipv4Addr>,
     neighbors: Neighbors,
     replies: Replies,
     counters: Counters,
@@ -98,6 +99,7 @@ impl Interface {
         Ok(Self {
             config,
             addresses: Vec::new(),
+            gateway: None,
             neighbors: Neighbors::new(config.max_neighbors, config.confirm_neighbors_after, seed),
             replies: config.reserve_replies()?,
             counters: Counters::default(),
@@ -141,6 +143,11 @@ impl Interface {
         self.addresses.retain(|address| address.ip != ip);
     }
 
+    /// Sets the gateway, or removes it with `None`
+    pub(crate) fn set_gateway(&mut self, gateway: Option<Ipv4Addr>) {
+        self.gateway = gateway;
+    }
+
     /// Returns `true` if the interface has an address
     fn has_address(&self, ip: Ipv4Addr) -> bool {
         self.addresses.iter().any(|address| address.ip == ip)
@@ -148,11 +155,26 @@ impl Interface {
 
     /// Returns the interface's address in the same network as `ip`, if any
     fn address_for(&self, ip: Ipv4Addr) -> Option<Ipv4Addr> {
-        let address = self
-            .addresses
-            .iter()
-            .find(|address| address.is_neighbor(ip));
+        let address = self.addresses.iter().find(|address| address.contains(ip));
         address.map(|address| address.ip)
+    }
+
+    /// Returns `true` if `ip` can be a neighbor: a host in one of the
+    /// interface's networks
+    fn is_neighbor(&self, ip: Ipv4Addr) -> bool {
+        self.is_valid_source(ip) && self.address_for(ip).is_some()
+    }
+
+    /// Returns the neighbor that a packet for `ip` goes to: `ip` itself if it is
+    /// in one of the interface's networks, or else the gateway (RFC 1122,
+    /// section 3.3.1.1)
+    fn next_hop(&self, ip: Ipv4Addr) -> Option<Ipv4Addr> {
+        let next_hop = if self.address_for(ip).is_some() {
+            ip
+        } else {
+            self.gateway?
+        };
+        self.is_neighbor(next_hop).then_some(next_hop)
     }
 
     /// Returns `true` if a packet can come from `ip` (RFC 1122, section

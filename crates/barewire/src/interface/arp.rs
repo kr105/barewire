@@ -32,7 +32,7 @@ impl Interface {
             return Err(DropReason::BadSource);
         }
 
-        let is_neighbor = self.is_valid_source(sender_ip) && self.address_for(sender_ip).is_some();
+        let is_neighbor = self.is_neighbor(sender_ip);
         let is_known = is_neighbor && self.neighbors.confirm(now, sender_ip, sender_mac);
         let target_ip = packet.target_ip();
         if !self.has_address(target_ip) {

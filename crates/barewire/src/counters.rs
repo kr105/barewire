@@ -26,6 +26,8 @@ pub struct Drops {
     pub not_for_us: u64,
     /// Received, but of a protocol or a kind that the stack does not handle
     pub unsupported: u64,
+    /// Not answered, because no route reaches the destination
+    pub no_route: u64,
     /// Not answered, because the MAC address to reply to was not known
     pub unknown_neighbor: u64,
     /// Not answered, because the reply is longer than the MTU
@@ -47,6 +49,7 @@ pub enum DropReason {
     BadSource,
     NotForUs,
     Unsupported,
+    NoRoute,
     UnknownNeighbor,
     ReplyTooLong,
     NoReplySlot,
@@ -73,6 +76,7 @@ impl Counters {
             DropReason::BadSource => &mut drops.bad_source,
             DropReason::NotForUs => &mut drops.not_for_us,
             DropReason::Unsupported => &mut drops.unsupported,
+            DropReason::NoRoute => &mut drops.no_route,
             DropReason::UnknownNeighbor => &mut drops.unknown_neighbor,
             DropReason::ReplyTooLong => &mut drops.reply_too_long,
             DropReason::NoReplySlot => &mut drops.no_reply_slot,
