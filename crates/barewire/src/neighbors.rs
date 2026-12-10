@@ -1,12 +1,12 @@
 //! The neighbors of an interface: the hosts it reaches without a router
 
-use core::hash::BuildHasher;
 use core::net::Ipv4Addr;
 use core::time::Duration;
 
 use barewire_packet::MacAddress;
 use hashbrown::HashMap;
-use siphasher::sip::SipHasher13;
+
+use crate::Seed;
 
 /// How long a neighbor has to answer before it is asked for again
 ///
@@ -18,19 +18,6 @@ const ASK_INTERVAL: Duration = Duration::from_secs(1);
 /// RFC 1122, section 2.3.2.1, says "typically" 2 to confirm a neighbor. Linux
 /// asks 3 times, whether it knew the neighbor or not.
 const MAX_ASKS: u8 = 3;
-
-/// The seed of the stack, which makes its hashes unpredictable, so that nobody
-/// can pick addresses that collide
-#[derive(Clone, Copy)]
-pub(crate) struct Seed(pub(crate) [u8; 16]);
-
-impl BuildHasher for Seed {
-    type Hasher = SipHasher13;
-
-    fn build_hasher(&self) -> SipHasher13 {
-        SipHasher13::new_with_key(&self.0)
-    }
-}
 
 /// The neighbors that an interface knows, and the ones it asks for
 pub(crate) struct Neighbors {

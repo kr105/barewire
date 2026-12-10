@@ -8,6 +8,7 @@ use barewire_packet::{IpProtocol, ipv4};
 
 use super::Interface;
 use crate::counters::DropReason;
+use crate::routes::Route;
 
 /// The TTL of the packets the stack sends: the default that IANA recommends,
 /// in the IP Time to Live Parameter list of its Internet Protocol Version 4
@@ -34,23 +35,22 @@ impl Interface {
         if !self.has_address(packet.destination()) {
             return Err(DropReason::NotForUs);
         }
-        if !self.is_valid_source(packet.source()) {
-            return Err(DropReason::BadSource);
-        }
+        let route_back = self.route_back(packet.source())?;
         if packet.more_fragments() || packet.fragment_offset() != 0 {
             return Err(DropReason::Unsupported);
         }
         match packet.protocol() {
-            IpProtocol::ICMP => self.handle_icmpv4(now, &packet),
+            IpProtocol::ICMP => self.handle_icmpv4(now, &packet, route_back),
             _ => Err(DropReason::Unsupported),
         }
     }
 
-    /// Answers a ping
+    /// Answers a ping, through the route back to who sent it
     fn handle_icmpv4(
         &mut self,
         now: Duration,
         packet: &ipv4::Packet<&[u8]>,
+        route_back: Option<Route>,
     ) -> Result<(), DropReason> {
         let request = icmpv4::Message::new(packet.payload())?;
         if !request.verify_checksum() {
@@ -60,7 +60,9 @@ impl Interface {
             return Err(DropReason::Unsupported);
         }
 
-        let next_hop = self.next_hop(packet.source()).ok_or(DropReason::NoRoute)?;
+        let next_hop = self
+            .next_hop(packet.source(), route_back)
+            .ok_or(DropReason::NoRoute)?;
         let destination = self
             .neighbors
             .find(now, next_hop)

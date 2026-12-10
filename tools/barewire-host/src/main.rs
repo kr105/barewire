@@ -93,7 +93,7 @@ fn new_stack(seed: [u8; 16], mtu: usize) -> Result<(Stack, InterfaceId), barewir
         confirm_neighbors_after: CONFIRM_NEIGHBORS_AFTER,
     })?;
     stack.add_address(interface, IP, PREFIX_LEN)?;
-    stack.set_gateway(interface, Some(GATEWAY))?;
+    stack.add_route(interface, Ipv4Addr::new(0, 0, 0, 0), 0, GATEWAY)?; // the default route
     Ok((stack, interface))
 }
 

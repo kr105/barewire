@@ -15,3 +15,4 @@ missing_docs = "warn"
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
+ip_constant = "allow" # 0.0.0.0/0 reads better as its octets than as UNSPECIFIED

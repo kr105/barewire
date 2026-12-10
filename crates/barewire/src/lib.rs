@@ -4,11 +4,15 @@
 extern crate alloc;
 
 use core::fmt;
+use core::hash::BuildHasher;
+
+use siphasher::sip::SipHasher13;
 
 mod counters;
 mod interface;
 mod neighbors;
 mod replies;
+mod routes;
 mod stack;
 
 pub use counters::{Counters, DropReason, Drops};
@@ -26,8 +30,11 @@ pub enum Error {
     OutOfMemory,
     /// The stack has no such interface
     UnknownInterface,
-    /// The prefix is longer than the address
+    /// The prefix is longer than the address, 0 for an address, or too short for
+    /// a route's network
     InvalidPrefix,
+    /// The interface already has a route with that prefix
+    RouteExists,
 }
 
 impl fmt::Display for Error {
@@ -36,11 +43,25 @@ impl fmt::Display for Error {
             Self::OutOfMemory => f.write_str("out of memory"),
             Self::UnknownInterface => f.write_str("unknown interface"),
             Self::InvalidPrefix => f.write_str("invalid prefix"),
+            Self::RouteExists => f.write_str("route already exists"),
         }
     }
 }
 
 impl core::error::Error for Error {}
+
+/// The seed of the stack, which makes its hashes unpredictable, so that nobody
+/// can pick addresses that collide
+#[derive(Clone, Copy)]
+pub(crate) struct Seed(pub(crate) [u8; 16]);
+
+impl BuildHasher for Seed {
+    type Hasher = SipHasher13;
+
+    fn build_hasher(&self) -> SipHasher13 {
+        SipHasher13::new_with_key(&self.0)
+    }
+}
 
 #[cfg(test)]
 mod tests {
