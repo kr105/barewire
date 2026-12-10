@@ -19,7 +19,7 @@ use barewire_tap::TapDevice;
 
 mod host;
 
-const USAGE: &str = "usage: barewire-host [INTERFACE]  (default: tap0)";
+const USAGE: &str = "usage: barewire-host [INTERFACE] (default: tap0)";
 
 /// The interface used when none is given
 const DEFAULT_INTERFACE: &str = "tap0";

@@ -7,10 +7,10 @@ use core::time::Duration;
 use barewire_packet::MacAddress;
 use barewire_packet::ethernet::{self, EtherType, Frame};
 
-use crate::Error;
 use crate::counters::{Counters, DropReason};
 use crate::neighbors::{Neighbors, Seed};
 use crate::replies::Replies;
+use crate::{Error, Received};
 
 mod arp;
 mod ipv4;
@@ -165,10 +165,14 @@ impl Interface {
     }
 
     /// Handles a frame that arrived
-    pub(crate) fn receive(&mut self, now: Duration, frame: &[u8]) {
+    pub(crate) fn receive(&mut self, now: Duration, frame: &[u8]) -> Received {
         self.counters.received += 1;
-        if let Err(reason) = self.handle(now, frame) {
-            self.counters.count_drops(reason, 1);
+        match self.handle(now, frame) {
+            Ok(()) => Received::Handled,
+            Err(reason) => {
+                self.counters.count_drops(reason, 1);
+                Received::Dropped(reason)
+            }
         }
     }
 

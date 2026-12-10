@@ -11,9 +11,9 @@ mod neighbors;
 mod replies;
 mod stack;
 
-pub use counters::{Counters, Drops};
+pub use counters::{Counters, DropReason, Drops};
 pub use interface::InterfaceConfig;
-pub use stack::{InterfaceId, Stack};
+pub use stack::{InterfaceId, Received, Stack};
 
 /// The packet formats the stack reads and writes, re-exported so an
 /// integrator uses the same version the stack was built with

@@ -6,19 +6,19 @@ use std::time::Duration;
 
 use barewire::packet::ethernet::{self, EtherType, Frame};
 use barewire::packet::{IpProtocol, arp, icmpv4, ipv4};
-use barewire::{InterfaceId, Stack};
+use barewire::{InterfaceId, Received, Stack};
 use barewire_linux::Device;
 
 /// One line describing a frame, prefixed with the seconds since the host
-/// started
+/// started and `direction`: `in` or `out`
 ///
 /// For the protocols barewire decodes, the line ends with a summary of the
 /// payload, such as `: who-has 10.77.0.2 tell 10.77.0.1` for an ARP request
-pub fn frame_line(elapsed: Duration, bytes: &[u8]) -> String {
-    let secs = elapsed.as_secs_f64();
+pub fn frame_line(elapsed: Duration, direction: &str, bytes: &[u8]) -> String {
+    let start = format!("{:>9.3} {direction:<3}", elapsed.as_secs_f64());
     let frame = match Frame::new(bytes) {
         Ok(frame) => frame,
-        Err(err) => return format!("{secs:>9.3} error: {err}, {} bytes", bytes.len()),
+        Err(err) => return format!("{start} error: {err}, {} bytes", bytes.len()),
     };
     let summary = match frame.ethertype() {
         EtherType::ARP => match arp::Packet::new(frame.payload()) {
@@ -31,7 +31,7 @@ pub fn frame_line(elapsed: Duration, bytes: &[u8]) -> String {
         },
         _ => String::new(),
     };
-    format!("{secs:>9.3} {frame}{summary}")
+    format!("{start} {frame}{summary}")
 }
 
 /// The summary of an IPv4 packet, and of the ICMP message in it, if any
@@ -64,14 +64,17 @@ pub fn run<D: Device, W: Write>(
         let timeout = deadline.map(|deadline| deadline.saturating_sub(clock()));
         if let Some(frame) = device.receive(timeout)? {
             let now = clock();
-            writeln!(out, "{}", frame_line(now, frame.as_ref()))?;
-            stack.receive(now, interface, frame.as_ref());
+            let line = frame_line(now, "in", frame.as_ref());
+            match stack.receive(now, interface, frame.as_ref()) {
+                Received::Handled => writeln!(out, "{line}")?,
+                Received::Dropped(reason) => writeln!(out, "{line} (dropped: {reason:?})")?,
+            }
         }
 
         while let Some(len) = stack.transmit(clock(), interface, &mut buffer) {
             let frame = &buffer[..len];
             device.send(frame)?;
-            writeln!(out, "{}", frame_line(clock(), frame))?;
+            writeln!(out, "{}", frame_line(clock(), "out", frame))?;
         }
     }
 }

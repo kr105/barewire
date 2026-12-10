@@ -5,7 +5,7 @@ use core::net::Ipv4Addr;
 use core::time::Duration;
 
 use crate::Error;
-use crate::counters::Counters;
+use crate::counters::{Counters, DropReason};
 use crate::interface::{Interface, InterfaceConfig};
 use crate::neighbors::Seed;
 
@@ -30,6 +30,15 @@ pub struct Stack {
 /// It means nothing to another stack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct InterfaceId(usize);
+
+/// What the stack did with a frame it received
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Received {
+    /// It handled the frame
+    Handled,
+    /// It dropped the frame
+    Dropped(DropReason),
+}
 
 impl Stack {
     /// Creates a stack without interfaces
@@ -118,11 +127,11 @@ impl Stack {
     /// If it asks for a reply, the reply waits for
     /// [`transmit`](Self::transmit), in one of the interface's
     /// [`reply_slots`](InterfaceConfig::reply_slots). What is dropped, and
-    /// why, goes to the interface's [`counters`](Self::counters). A frame from
-    /// an interface that the stack does not have is ignored.
-    pub fn receive(&mut self, now: Duration, id: InterfaceId, frame: &[u8]) {
-        if let Ok(interface) = self.interface_mut(id) {
-            interface.receive(now, frame);
+    /// why, also goes to the interface's [`counters`](Self::counters).
+    pub fn receive(&mut self, now: Duration, id: InterfaceId, frame: &[u8]) -> Received {
+        match self.interface_mut(id) {
+            Ok(interface) => interface.receive(now, frame),
+            Err(_) => Received::Dropped(DropReason::UnknownInterface),
         }
     }
 
@@ -354,7 +363,8 @@ mod tests {
     #[test]
     fn answers_pings() {
         let (mut stack, interface) = new_stack(CONFIG);
-        stack.receive(Duration::ZERO, interface, &ARP_REQUEST);
+        let received = stack.receive(Duration::ZERO, interface, &ARP_REQUEST);
+        assert_eq!(received, Received::Handled);
         assert_eq!(transmit(&mut stack, interface).unwrap(), ARP_REPLY);
 
         // the request said who the peer is, so the stack does not have to ask
@@ -371,8 +381,15 @@ mod tests {
         let mut drops = Drops::default();
         count(&mut drops);
         let (mut stack, interface) = new_stack(CONFIG);
-        stack.receive(Duration::ZERO, interface, frame);
+        let received = stack.receive(Duration::ZERO, interface, frame);
         assert_eq!(transmit(&mut stack, interface), None, "case {case}");
+        // the reason it gives is the one it counts
+        let Received::Dropped(reason) = received else {
+            panic!("case {case}: {received:?}");
+        };
+        let mut counted = Counters::default();
+        counted.count_drops(reason, 1);
+        assert_eq!(counted.drops, drops, "case {case}");
         let counters = Counters {
             received: 1,
             sent: 0,
@@ -878,7 +895,8 @@ mod tests {
             stack.add_address(unknown, IP, 24),
             Err(Error::UnknownInterface)
         );
-        stack.receive(Duration::ZERO, unknown, &ARP_REQUEST);
+        let received = stack.receive(Duration::ZERO, unknown, &ARP_REQUEST);
+        assert_eq!(received, Received::Dropped(DropReason::UnknownInterface));
         assert_eq!(transmit(&mut stack, unknown), None);
     }
 }

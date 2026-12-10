@@ -34,14 +34,14 @@ pub struct Drops {
     pub no_reply_slot: u64,
     /// Not sent, because the frame did not fit the buffer to write it in
     pub buffer_too_short: u64,
-    /// Not sent, because the interface was configured again while the reply
-    /// waited
+    /// Not sent, because the interface was configured again while the reply waited
     pub reconfigured: u64,
 }
 
-/// Why a frame is dropped: the counter of [`Drops`] it goes to
-#[derive(Clone, Copy)]
-pub(crate) enum DropReason {
+/// Why a frame was dropped
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(missing_docs)] // described in `Drops`
+pub enum DropReason {
     Malformed,
     BadChecksum,
     BadSource,
@@ -52,6 +52,8 @@ pub(crate) enum DropReason {
     NoReplySlot,
     BufferTooShort,
     Reconfigured,
+    /// Received through an interface that the stack does not have
+    UnknownInterface,
 }
 
 /// A frame that cannot be viewed as a packet is malformed
@@ -76,6 +78,7 @@ impl Counters {
             DropReason::NoReplySlot => &mut drops.no_reply_slot,
             DropReason::BufferTooShort => &mut drops.buffer_too_short,
             DropReason::Reconfigured => &mut drops.reconfigured,
+            DropReason::UnknownInterface => return, // no interface to count it
         };
         *counter += frames;
     }
