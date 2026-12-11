@@ -9,7 +9,7 @@ use barewire_packet::{self as packet, MacAddress};
 use crate::counters::{BufferTooShort, Counters, DropReason};
 use crate::neighbors::Neighbors;
 use crate::replies::Replies;
-use crate::routes::{Route, Routes, is_special};
+use crate::routes::Routes;
 use crate::{Error, Received, Seed};
 
 mod arp;
@@ -85,12 +85,15 @@ impl Interface {
 
     /// Adds an address, or changes its prefix if the interface already has it
     pub(crate) fn add_address(&mut self, ip: Ipv4Addr, prefix_len: u8) -> Result<(), Error> {
-        self.routes.add_address(ip, prefix_len)
+        self.routes.add_address(ip, prefix_len)?;
+        self.forget_unreachable_neighbors();
+        Ok(())
     }
 
     /// Removes an address, if the interface has it
     pub(crate) fn remove_address(&mut self, ip: Ipv4Addr) {
         self.routes.remove_address(ip);
+        self.forget_unreachable_neighbors();
     }
 
     /// Adds a route, directly on the link or through a gateway
@@ -100,55 +103,22 @@ impl Interface {
         prefix_len: u8,
         gateway: Option<Ipv4Addr>,
     ) -> Result<(), Error> {
-        self.routes.add_route(network, prefix_len, gateway)
+        self.routes.add_route(network, prefix_len, gateway)?;
+        self.forget_unreachable_neighbors();
+        Ok(())
     }
 
     /// Removes an explicit route, if the interface has it
     pub(crate) fn remove_route(&mut self, network: Ipv4Addr, prefix_len: u8) -> Result<(), Error> {
-        self.routes.remove_route(network, prefix_len)
+        self.routes.remove_route(network, prefix_len)?;
+        self.forget_unreachable_neighbors();
+        Ok(())
     }
 
-    /// Returns `true` if the interface has an address
-    fn has_address(&self, ip: Ipv4Addr) -> bool {
-        self.routes.is_own(ip)
-    }
-
-    /// Returns `true` if `ip` can be the address of another host: one that
-    /// packets come from and go to (RFC 1122, section 3.2.1.3)
-    fn can_be_another_host(&self, ip: Ipv4Addr) -> bool {
-        !is_special(ip) && !self.routes.is_own(ip) && !self.routes.is_reserved(ip)
-    }
-
-    /// Returns the interface's address to use when talking to `ip`, if `ip` can
-    /// be a neighbor
-    fn address_for(&self, ip: Ipv4Addr) -> Option<Ipv4Addr> {
-        if !self.can_be_another_host(ip) {
-            return None;
-        }
-        match self.routes.find(ip) {
-            Some(Route::OnLink { source }) => Some(source),
-            _ => None,
-        }
-    }
-
-    /// Returns `true` if `ip` can be a neighbor: a host reached directly on the
-    /// link
-    fn is_neighbor(&self, ip: Ipv4Addr) -> bool {
-        self.address_for(ip).is_some()
-    }
-
-    /// Returns the neighbor that a packet for `ip` goes to: `ip` itself if it
-    /// is reached directly on the link, or else the gateway (RFC 1122, section
-    /// 3.3.1.1)
-    fn next_hop(&self, ip: Ipv4Addr) -> Option<Ipv4Addr> {
-        if !self.can_be_another_host(ip) {
-            return None;
-        }
-        match self.routes.find(ip)? {
-            Route::OnLink { .. } => Some(ip),
-            Route::Gateway(gateway) if self.is_neighbor(gateway) => Some(gateway),
-            Route::Gateway(_) => None,
-        }
+    /// Forgets every neighbor that is no longer reached directly on the link
+    fn forget_unreachable_neighbors(&mut self) {
+        let routes = &self.routes;
+        self.neighbors.retain(|ip| routes.is_neighbor(ip));
     }
 
     /// Handles a frame that arrived
@@ -211,6 +181,18 @@ impl Interface {
         }
     }
 
+    /// Checks that a reply of `payload_len` bytes fits the MTU and has a free
+    /// slot to wait in
+    fn check_reply(&self, payload_len: usize) -> Result<(), DropReason> {
+        if payload_len > self.config.mtu {
+            return Err(DropReason::ReplyTooLong);
+        }
+        if !self.replies.has_free() {
+            return Err(DropReason::NoReplySlot);
+        }
+        Ok(())
+    }
+
     /// Adds a reply to the ones that wait, and returns its payload, to be
     /// written
     ///
@@ -222,9 +204,7 @@ impl Interface {
         ethertype: EtherType,
         payload_len: usize,
     ) -> Result<&mut [u8], DropReason> {
-        if payload_len > self.config.mtu {
-            return Err(DropReason::ReplyTooLong);
-        }
+        self.check_reply(payload_len)?;
         let frame = self
             .replies
             .add(ethernet::HEADER_LEN + payload_len)

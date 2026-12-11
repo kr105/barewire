@@ -31,10 +31,10 @@ impl Interface {
         if !packet.verify_checksum() {
             return Err(DropReason::BadChecksum);
         }
-        if !self.has_address(packet.destination()) {
+        if !self.routes.is_own(packet.destination()) {
             return Err(DropReason::NotForUs);
         }
-        if !self.can_be_another_host(packet.source()) {
+        if !self.routes.can_be_another_host(packet.source()) {
             return Err(DropReason::BadSource);
         }
         if packet.more_fragments() || packet.fragment_offset() != 0 {
@@ -60,12 +60,16 @@ impl Interface {
             return Err(DropReason::Unsupported);
         }
 
-        let next_hop = self.next_hop(packet.source()).ok_or(DropReason::NoRoute)?;
+        let next_hop = self
+            .routes
+            .next_hop(packet.source())
+            .ok_or(DropReason::NoRoute)?;
+        let len = ipv4::MIN_HEADER_LEN + packet.payload().len();
+        self.check_reply(len)?;
         let destination = self
             .neighbors
             .find(now, next_hop)
             .ok_or(DropReason::UnknownNeighbor)?;
-        let len = ipv4::MIN_HEADER_LEN + packet.payload().len();
         let payload = self.add_reply(destination, EtherType::IPV4, len)?;
         let mut reply = ipv4::Packet::init(payload)?;
         // A packet that is never fragmented needs no identification (RFC 6864)

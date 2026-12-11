@@ -22,9 +22,13 @@ const MAX_ASKS: u8 = 3;
 /// The neighbors that an interface knows, and the ones it asks for
 pub(crate) struct Neighbors {
     table: Table,
-    /// All the neighbors: first the ones that were never confirmed, and then
-    /// the others, the one confirmed the longest ago first
-    by_age: List,
+    /// The neighbors that were never confirmed, oldest first
+    unconfirmed: List,
+    /// The confirmed neighbors, the one confirmed the longest ago first
+    confirmed: List,
+    /// The confirmed neighbors learned from an ARP request and not used yet,
+    /// oldest first
+    passive: List,
     /// The neighbors to ask for, the next one first
     asks: List,
     /// How many neighbors fit the table
@@ -43,8 +47,12 @@ struct Neighbor {
     /// How many times it was asked for without an answer, and when to ask
     /// again, or `None` if it is not being asked for
     asked: Option<(u8, Duration)>,
-    /// Its links in `by_age`
-    age_links: Option<Links>,
+    /// Its links in `unconfirmed`, where it is until it is confirmed
+    unconfirmed_links: Option<Links>,
+    /// Its links in `confirmed`, where it is once it is confirmed
+    confirmed_links: Option<Links>,
+    /// Its links in `passive`, where it stays until the stack uses it
+    passive_links: Option<Links>,
     /// Its links in `asks`, where it is while its `asked` is `Some`
     ask_links: Option<Links>,
 }
@@ -54,7 +62,9 @@ impl Neighbors {
     pub(crate) const fn new(max: usize, confirm_after: Duration, seed: Seed) -> Self {
         Self {
             table: HashMap::with_hasher(seed),
-            by_age: List::new(|neighbor| &mut neighbor.age_links),
+            unconfirmed: List::new(|neighbor| &mut neighbor.unconfirmed_links),
+            confirmed: List::new(|neighbor| &mut neighbor.confirmed_links),
+            passive: List::new(|neighbor| &mut neighbor.passive_links),
             asks: List::new(|neighbor| &mut neighbor.ask_links),
             max,
             confirm_after,
@@ -66,7 +76,15 @@ impl Neighbors {
         self.max = max;
         self.confirm_after = confirm_after;
         while self.table.len() > max {
-            self.forget_oldest();
+            let Some(ip) = self
+                .unconfirmed
+                .first
+                .or(self.passive.first)
+                .or(self.confirmed.first)
+            else {
+                break;
+            };
+            self.forget(ip);
         }
     }
 
@@ -76,13 +94,15 @@ impl Neighbors {
     /// with ARP.
     pub(crate) fn find(&mut self, now: Duration, ip: Ipv4Addr) -> Option<MacAddress> {
         let Some(neighbor) = self.table.get(&ip) else {
-            if self.can_ask_for_another(now) && self.insert(ip, None) {
+            if self.insert(now, ip, None) {
                 self.ask(now, ip);
             }
             return None;
         };
-        let (mac, _) = neighbor.known?;
-        if self.is_old(neighbor, now) && neighbor.asked.is_none() {
+        let (mac, at) = neighbor.known?;
+        let should_ask = self.is_old(at, now) && neighbor.asked.is_none();
+        self.passive.remove(&mut self.table, ip); // now in use
+        if should_ask {
             self.ask(now, ip);
         }
         Some(mac)
@@ -95,29 +115,52 @@ impl Neighbors {
         let Some(neighbor) = self.table.get_mut(&ip) else {
             return false;
         };
+        let is_passive = neighbor.passive_links.is_some();
         neighbor.known = Some((mac, now));
         neighbor.asked = None;
         self.asks.remove(&mut self.table, ip);
-        self.by_age.put_last(&mut self.table, ip);
+        self.unconfirmed.remove(&mut self.table, ip);
+        if is_passive {
+            self.passive.put_last(&mut self.table, ip);
+        }
+        self.confirmed.put_last(&mut self.table, ip);
         true
     }
 
     /// Adds a neighbor that is not in the table, if there is room
     ///
-    /// With the table full, only a neighbor that was never confirmed, or one
-    /// that has to be confirmed again, makes room. Otherwise, a flood of ARP
-    /// requests could push active neighbors out.
+    /// With the table full, only a neighbor that has to be confirmed again
+    /// makes room. Otherwise, a flood of ARP requests could push active
+    /// neighbors or pending requests out.
     pub(crate) fn add(&mut self, now: Duration, ip: Ipv4Addr, mac: MacAddress) {
-        if self.can_add_another(now) {
-            self.insert(ip, Some((mac, now)));
-        }
+        self.insert(now, ip, Some((mac, now)));
     }
 
     /// Forgets a neighbor
     pub(crate) fn forget(&mut self, ip: Ipv4Addr) {
+        self.unconfirmed.remove(&mut self.table, ip);
+        self.confirmed.remove(&mut self.table, ip);
+        self.passive.remove(&mut self.table, ip);
         self.asks.remove(&mut self.table, ip);
-        self.by_age.remove(&mut self.table, ip);
         self.table.remove(&ip);
+    }
+
+    /// Forgets every neighbor for which `keep` returns `false`
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(Ipv4Addr) -> bool) {
+        let mut next = self.unconfirmed.first;
+        while let Some(ip) = next {
+            next = self.unconfirmed.next(&mut self.table, ip);
+            if !keep(ip) {
+                self.forget(ip);
+            }
+        }
+        let mut next = self.confirmed.first;
+        while let Some(ip) = next {
+            next = self.confirmed.next(&mut self.table, ip);
+            if !keep(ip) {
+                self.forget(ip);
+            }
+        }
     }
 
     /// Returns the next neighbor to ask for now, and its MAC address if it is
@@ -146,35 +189,18 @@ impl Neighbors {
         neighbor.asked.map(|(_, at)| at)
     }
 
-    /// Returns `true` if there is room to ask for a neighbor not in the table
-    ///
-    /// With the table full, only a neighbor that has to be confirmed again
-    /// makes room. Otherwise, the ones in use would push each other out,
-    /// flooding with ARP (RFC 1122, section 2.3.2.1).
-    fn can_ask_for_another(&self, now: Duration) -> bool {
-        self.table.len() < self.max || self.oldest().is_some_and(|oldest| self.is_old(oldest, now))
+    /// Returns the neighbor confirmed the longest ago, if it has to be confirmed
+    /// again
+    fn old_neighbor(&self, now: Duration) -> Option<Ipv4Addr> {
+        let ip = self.confirmed.first?;
+        let (_, at) = self.table.get(&ip)?.known?;
+        if self.is_old(at, now) { Some(ip) } else { None }
     }
 
-    /// Returns `true` if there is room to add a confirmed neighbor not in the
-    /// table
-    fn can_add_another(&self, now: Duration) -> bool {
-        self.table.len() < self.max
-            || self
-                .oldest()
-                .is_some_and(|oldest| oldest.known.is_none() || self.is_old(oldest, now))
-    }
-
-    /// Returns the first neighbor in `by_age`, the one to forget first
-    fn oldest(&self) -> Option<&Neighbor> {
-        self.table.get(&self.by_age.first?)
-    }
-
-    /// Returns `true` if a neighbor is known, but has to be confirmed again
-    fn is_old(&self, neighbor: &Neighbor, now: Duration) -> bool {
+    /// Returns `true` if a confirmation at `at` has to be confirmed again
+    fn is_old(&self, at: Duration, now: Duration) -> bool {
         let confirm_after = self.confirm_after.max(ASK_INTERVAL); // not to ask more often
-        neighbor
-            .known
-            .is_some_and(|(_, at)| now.saturating_sub(at) >= confirm_after)
+        now.saturating_sub(at) >= confirm_after
     }
 
     /// Asks for a neighbor in the table, starting now
@@ -187,34 +213,44 @@ impl Neighbors {
 
     /// Inserts a neighbor in the table, forgetting another if it is full
     ///
-    /// Returns `false` if it does not fit, or there is not enough memory.
-    fn insert(&mut self, ip: Ipv4Addr, known: Option<(MacAddress, Duration)>) -> bool {
-        if self.max == 0 || self.table.try_reserve(1).is_err() {
+    /// Only an old neighbor makes room, or a passive one for a neighbor that the
+    /// stack asks for: fresh ones in use would push each other out, flooding with
+    /// ARP (RFC 1122, section 2.3.2.1). Returns `false` if it does not fit, or
+    /// there is not enough memory.
+    fn insert(&mut self, now: Duration, ip: Ipv4Addr, known: Option<(MacAddress, Duration)>) -> bool {
+        if self.max == 0 {
             return false;
         }
-        if self.table.len() >= self.max {
-            self.forget_oldest();
+        let full = self.table.len() >= self.max;
+        let to_forget = if !full {
+            None
+        } else if known.is_some() {
+            self.old_neighbor(now)
+        } else {
+            self.old_neighbor(now).or(self.passive.first)
+        };
+        if (full && to_forget.is_none()) || self.table.try_reserve(1).is_err() {
+            return false;
+        }
+        if let Some(other) = to_forget {
+            self.forget(other);
         }
         let neighbor = Neighbor {
             known,
             asked: None,
-            age_links: None,
+            unconfirmed_links: None,
+            confirmed_links: None,
+            passive_links: None,
             ask_links: None,
         };
         self.table.insert(ip, neighbor);
         if known.is_some() {
-            self.by_age.put_last(&mut self.table, ip);
+            self.confirmed.put_last(&mut self.table, ip);
+            self.passive.put_last(&mut self.table, ip);
         } else {
-            self.by_age.put_first(&mut self.table, ip);
+            self.unconfirmed.put_last(&mut self.table, ip);
         }
         true
-    }
-
-    /// Forgets the oldest neighbor
-    fn forget_oldest(&mut self) {
-        if let Some(ip) = self.by_age.first {
-            self.forget(ip);
-        }
     }
 }
 
@@ -245,6 +281,12 @@ impl List {
             last: None,
             links,
         }
+    }
+
+    /// Returns the neighbor after `ip` in the list, if any
+    fn next(&self, table: &mut Table, ip: Ipv4Addr) -> Option<Ipv4Addr> {
+        let neighbor = table.get_mut(&ip)?;
+        (self.links)(neighbor).as_ref()?.next
     }
 
     /// Puts a neighbor first, wherever it was

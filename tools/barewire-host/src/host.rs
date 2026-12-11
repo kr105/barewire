@@ -59,20 +59,26 @@ pub fn run<D: Device, W: Write>(
     mut clock: impl FnMut() -> Duration,
 ) -> io::Result<Infallible> {
     let mut buffer = vec![0; ethernet::HEADER_LEN + mtu];
+    let invalid = |err| io::Error::new(io::ErrorKind::InvalidInput, err);
     loop {
         let deadline = stack.next_deadline();
         let timeout = deadline.map(|deadline| deadline.saturating_sub(clock()));
         if let Some(frame) = device.receive(timeout)? {
             let now = clock();
             let line = frame_line(now, "in", frame.as_ref());
-            match stack.receive(now, interface, frame.as_ref()) {
-                Ok(Received::Handled) => writeln!(out, "{line}")?,
-                Ok(Received::Dropped(reason)) => writeln!(out, "{line} (dropped: {reason:?})")?,
-                Err(err) => return Err(io::Error::new(io::ErrorKind::InvalidInput, err)),
+            match stack
+                .receive(now, interface, frame.as_ref())
+                .map_err(invalid)?
+            {
+                Received::Handled => writeln!(out, "{line}")?,
+                Received::Dropped(reason) => writeln!(out, "{line} (dropped: {reason:?})")?,
             }
         }
 
-        while let Some(len) = stack.transmit(clock(), interface, &mut buffer) {
+        while let Some(len) = stack
+            .transmit(clock(), interface, &mut buffer)
+            .map_err(invalid)?
+        {
             let frame = &buffer[..len];
             device.send(frame)?;
             writeln!(out, "{}", frame_line(clock(), "out", frame))?;

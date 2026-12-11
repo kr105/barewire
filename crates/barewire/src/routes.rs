@@ -9,7 +9,7 @@ use crate::{Error, Seed};
 
 /// How an interface reaches an address
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Route {
+enum Route {
     /// Reached directly on the link, from `source`
     OnLink { source: Ipv4Addr },
     /// Reached through a gateway
@@ -86,10 +86,10 @@ impl Address {
     }
 }
 
-/// Returns `true` if no host can have `ip` in any network: the unspecified,
+/// Returns `true` if no host can have `ip` in any network: `0.0.0.0/8`,
 /// broadcast, multicast and loopback addresses (RFC 1122, section 3.2.1.3)
-pub(crate) fn is_special(ip: Ipv4Addr) -> bool {
-    ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast() || ip.is_loopback()
+fn is_special(ip: Ipv4Addr) -> bool {
+    ip.octets()[0] == 0 || ip.is_broadcast() || ip.is_multicast() || ip.is_loopback()
 }
 
 /// Returns the prefix of a route's network, checking that the network has no
@@ -133,9 +133,47 @@ impl Routes {
         self.ips.get(&ip).is_some_and(|entry| entry.own)
     }
 
+    /// Returns `true` if `ip` can be the address of another host: one that
+    /// packets come from and go to (RFC 1122, section 3.2.1.3)
+    pub(crate) fn can_be_another_host(&self, ip: Ipv4Addr) -> bool {
+        !is_special(ip) && !self.is_own(ip) && !self.is_reserved(ip)
+    }
+
+    /// Returns the interface's address to use when talking to `ip`, if `ip` can
+    /// be a neighbor
+    pub(crate) fn address_for(&self, ip: Ipv4Addr) -> Option<Ipv4Addr> {
+        if !self.can_be_another_host(ip) {
+            return None;
+        }
+        match self.find(ip) {
+            Some(Route::OnLink { source }) => Some(source),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if `ip` can be a neighbor: a host reached directly on the
+    /// link
+    pub(crate) fn is_neighbor(&self, ip: Ipv4Addr) -> bool {
+        self.address_for(ip).is_some()
+    }
+
+    /// Returns the neighbor that a packet for `ip` goes to: `ip` itself if it
+    /// is reached directly on the link, or else the gateway (RFC 1122, section
+    /// 3.3.1.1)
+    pub(crate) fn next_hop(&self, ip: Ipv4Addr) -> Option<Ipv4Addr> {
+        if !self.can_be_another_host(ip) {
+            return None;
+        }
+        match self.find(ip)? {
+            Route::OnLink { .. } => Some(ip),
+            Route::Gateway(gateway) if self.is_neighbor(gateway) => Some(gateway),
+            Route::Gateway(_) => None,
+        }
+    }
+
     /// Returns `true` if `ip` is the first or the last address of a connected
     /// network (RFC 1122, section 3.2.1.3)
-    pub(crate) fn is_reserved(&self, ip: Ipv4Addr) -> bool {
+    fn is_reserved(&self, ip: Ipv4Addr) -> bool {
         self.ips.get(&ip).is_some_and(|entry| entry.reserved_by > 0)
     }
 
@@ -144,7 +182,7 @@ impl Routes {
     ///
     /// A connected network takes precedence over an explicit route with the
     /// same prefix.
-    pub(crate) fn find(&self, ip: Ipv4Addr) -> Option<Route> {
+    fn find(&self, ip: Ipv4Addr) -> Option<Route> {
         for prefix_len in (0..=32u8).rev() {
             if self.counts[usize::from(prefix_len)] == 0 {
                 continue;

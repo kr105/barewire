@@ -35,10 +35,10 @@ impl Interface {
             return Err(DropReason::BadSource);
         }
 
-        let is_neighbor = self.is_neighbor(sender_ip);
+        let is_neighbor = self.routes.is_neighbor(sender_ip);
         let is_known = is_neighbor && self.neighbors.confirm(now, sender_ip, sender_mac);
         let target_ip = packet.target_ip();
-        if !self.has_address(target_ip) {
+        if !self.routes.is_own(target_ip) {
             return if is_known {
                 Ok(())
             } else {
@@ -75,8 +75,8 @@ impl Interface {
     ) -> Option<Result<usize, BufferTooShort>> {
         loop {
             let (ip, mac) = self.neighbors.next_ask(now)?;
-            let Some(address) = self.address_for(ip) else {
-                self.neighbors.forget(ip); // the address in its network was removed
+            let Some(address) = self.routes.address_for(ip) else {
+                self.neighbors.forget(ip);
                 continue;
             };
             let destination = mac.unwrap_or(MacAddress::BROADCAST);

@@ -188,11 +188,20 @@ impl Stack {
     /// Writes the next frame to send now through an interface at the start of
     /// `buffer`, and returns its length
     ///
-    /// Returns `None` if there is nothing to send. A buffer that fits the
+    /// Returns `Ok(None)` if there is nothing to send. A buffer that fits the
     /// Ethernet header and the [`mtu`](InterfaceConfig::mtu) fits any frame:
     /// one that does not fit is dropped.
-    pub fn transmit(&mut self, now: Duration, id: InterfaceId, buffer: &mut [u8]) -> Option<usize> {
-        self.interface_mut(id).ok()?.transmit(now, buffer)
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::UnknownInterface`] if the stack has no such interface.
+    pub fn transmit(
+        &mut self,
+        now: Duration,
+        id: InterfaceId,
+        buffer: &mut [u8],
+    ) -> Result<Option<usize>, Error> {
+        Ok(self.interface_mut(id)?.transmit(now, buffer))
     }
 
     /// Returns when to call [`transmit`](Self::transmit) next, on every
@@ -345,7 +354,7 @@ mod tests {
     /// The next frame that an interface sends at a time
     fn transmit_at(now: Duration, stack: &mut Stack, interface: InterfaceId) -> Option<Vec<u8>> {
         let mut buffer = vec![0xaa; 16_384]; // a device does not clear what it lends
-        let len = stack.transmit(now, interface, &mut buffer)?;
+        let len = stack.transmit(now, interface, &mut buffer).unwrap()?;
         buffer.truncate(len);
         Some(buffer)
     }
@@ -504,9 +513,10 @@ mod tests {
         }
 
         #[rustfmt::skip]
-        let packet_cases: [(Edit<Drops>, PacketEdit); 13] = [
+        let packet_cases: [(Edit<Drops>, PacketEdit); 14] = [
             (|drops| drops.not_for_us = 1, |packet| packet.set_destination(Ipv4Addr::new(10, 77, 0, 255))),
             (|drops| drops.bad_source = 1, |packet| packet.set_source(Ipv4Addr::UNSPECIFIED)),
+            (|drops| drops.bad_source = 1, |packet| packet.set_source(Ipv4Addr::new(0, 0, 0, 1))),
             (|drops| drops.bad_source = 1, |packet| packet.set_source(Ipv4Addr::BROADCAST)),
             (|drops| drops.bad_source = 1, |packet| packet.set_source(Ipv4Addr::new(224, 0, 0, 1))),
             (|drops| drops.bad_source = 1, |packet| packet.set_source(Ipv4Addr::LOCALHOST)),
@@ -564,13 +574,20 @@ mod tests {
             assert_eq!(counters.drops.reply_too_long, 1);
         }
 
-        // nothing fits, or there is nowhere to wait
-        for (mtu, reply_slots) in [(0, 8), (1500, 0)] {
+        // nothing fits, or there is nowhere to wait: neither sends a reply nor
+        // asks for an unknown neighbor
+        for (mtu, reply_slots, ping_drop) in [
+            (0, 8, DropReason::ReplyTooLong),
+            (1500, 0, DropReason::NoReplySlot),
+        ] {
             let (mut stack, interface) = new_stack(InterfaceConfig {
                 mtu,
                 reply_slots,
                 ..CONFIG
             });
+            let received = receive(&mut stack, interface, &ECHO_REQUEST);
+            assert_eq!(received, Received::Dropped(ping_drop));
+            assert_eq!(transmit(&mut stack, interface), None);
             receive(&mut stack, interface, &ARP_REQUEST);
             assert_eq!(transmit(&mut stack, interface), None);
         }
@@ -586,7 +603,7 @@ mod tests {
             receive(&mut stack, interface, &ARP_REQUEST);
             let mut buffer = [0; ARP_REPLY.len()];
             let len = stack.transmit(Duration::ZERO, interface, &mut buffer);
-            assert_eq!(len, Some(ARP_REPLY.len()));
+            assert_eq!(len, Ok(Some(ARP_REPLY.len())));
             assert_eq!(buffer, ARP_REPLY);
         }
         let counters = stack.counters(interface).unwrap();
@@ -817,10 +834,10 @@ mod tests {
         assert_eq!(ask(half * 4, &mut stack, b), Some(3));
         assert_eq!(stack.next_deadline(), Some(half * 5)); // of `a`
 
-        // without an address in its network, it can no longer be asked for
+        // without an address in its network, it is forgotten immediately
         stack.remove_address(a, IP).unwrap();
-        assert_eq!(ask(half * 5, &mut stack, a), None);
         assert_eq!(stack.next_deadline(), Some(half * 6)); // of `b`
+        assert_eq!(ask(half * 5, &mut stack, a), None);
     }
 
     #[test]
@@ -909,10 +926,18 @@ mod tests {
             assert_eq!(ping(now, n, &mut stack), sent, "host {n}, second {second}");
         }
 
-        // 13 asks for the stack, and takes the place of 11, which has not answered
+        // 13 asking for the stack cannot push out the pending request for 11
         let now = SECOND * 32;
         learn(now, 13, &mut stack);
+        assert_eq!(stack.next_deadline(), Some(SECOND * 33));
+
+        // once 11 gives up, 13 fits
+        for second in 33..=35 {
+            let _ = transmit_at(SECOND * second, &mut stack, interface);
+        }
         assert_eq!(stack.next_deadline(), None);
+        let now = SECOND * 35;
+        learn(now, 13, &mut stack);
         for n in [12, 13] {
             assert_eq!(ping(now, n, &mut stack), reply, "host {n}");
         }
@@ -924,6 +949,105 @@ mod tests {
         stack.configure_interface(interface, config).unwrap();
         learn(now, 12, &mut stack); // it does not fit either
         assert_eq!(ping(now, 12, &mut stack), None);
+    }
+
+    #[test]
+    fn an_unconfirmed_neighbor_does_not_block_forgetting_old_ones() {
+        let host = |n| Ipv4Addr::new(10, 77, 0, n);
+        let (mut stack, interface) = new_stack(InterfaceConfig {
+            max_neighbors: 2,
+            ..CONFIG
+        });
+        for n in [10, 11] {
+            let mac = MacAddress([0x02, 0, 0, 0, 0, n]);
+            receive(&mut stack, interface, &arp(Operation::REQUEST, mac, host(n), IP));
+            let _ = transmit(&mut stack, interface);
+            receive(&mut stack, interface, &ping_from(host(n)));
+            assert!(transmit(&mut stack, interface).is_some()); // active
+        }
+
+        // once both are old, asking for one does not block asking for another
+        let old = SECOND * 30;
+        for n in [12, 13] {
+            receive_at(old, &mut stack, interface, &ping_from(host(n)));
+            let ask = transmit_at(old, &mut stack, interface).unwrap();
+            assert_eq!(ask[38..42], host(n).octets(), "host {n}");
+        }
+    }
+
+    #[test]
+    fn an_arp_request_flood_cannot_block_outgoing_lookups() {
+        let host = |n| Ipv4Addr::new(10, 77, 0, n);
+        let mac = |n| MacAddress([0x02, 0, 0, 0, 0, n]);
+        let (mut stack, interface) = new_stack(InterfaceConfig {
+            max_neighbors: 2,
+            ..CONFIG
+        });
+
+        // a flood of ARP requests fills the table with neighbors that were
+        // never used, and keeps refreshing them
+        for (second, n) in [(0, 10), (0, 11), (1, 10), (1, 11)] {
+            let now = SECOND * second;
+            let request = arp(Operation::REQUEST, mac(n), host(n), IP);
+            receive_at(now, &mut stack, interface, &request);
+            assert!(transmit_at(now, &mut stack, interface).is_some());
+        }
+
+        // asking for another neighbor still forgets one that was never used
+        let now = SECOND;
+        receive_at(now, &mut stack, interface, &ping_from(host(12)));
+        let ask = transmit_at(now, &mut stack, interface).unwrap();
+        assert_eq!(ask[38..42], host(12).octets());
+
+        // another ARP request cannot push out the neighbor it is asking for
+        let request = arp(Operation::REQUEST, mac(13), host(13), IP);
+        receive_at(now, &mut stack, interface, &request);
+        assert!(transmit_at(now, &mut stack, interface).is_some());
+        let answer = arp(Operation::REPLY, mac(12), host(12), IP);
+        assert_eq!(
+            receive_at(now, &mut stack, interface, &answer),
+            Received::Handled
+        );
+        receive_at(now, &mut stack, interface, &ping_from(host(12)));
+        assert_eq!(
+            transmit_at(now, &mut stack, interface).unwrap()[..6],
+            mac(12).0
+        );
+    }
+
+    #[test]
+    fn forgets_neighbors_that_are_no_longer_on_the_link() {
+        let (mut stack, interface) = stack_with_peer(InterfaceConfig {
+            max_neighbors: 1,
+            ..CONFIG
+        });
+        // make PEER_IP active and fresh
+        receive(&mut stack, interface, &ECHO_REQUEST);
+        assert_eq!(transmit(&mut stack, interface).unwrap(), ECHO_REPLY);
+
+        // moving to another network forgets PEER_IP, freeing its slot right away
+        let new_ip = Ipv4Addr::new(10, 88, 0, 2);
+        let new_peer = Ipv4Addr::new(10, 88, 0, 1);
+        stack.remove_address(interface, IP).unwrap();
+        stack.add_address(interface, new_ip, 24).unwrap();
+        let mut ping = ping_from(new_peer);
+        let mut packet = ipv4::Packet::new(&mut ping[ethernet::HEADER_LEN..]).unwrap();
+        packet.set_destination(new_ip);
+        packet.fill_checksum();
+        receive(&mut stack, interface, &ping);
+        let ask = transmit(&mut stack, interface).unwrap();
+        assert_eq!(ask[38..42], new_peer.octets());
+
+        // replacing its route with a gateway forgets it as an on-link neighbor
+        let answer = arp(Operation::REPLY, PEER_MAC, new_peer, new_ip);
+        assert_eq!(receive(&mut stack, interface, &answer), Received::Handled);
+        let gateway = Ipv4Addr::new(10, 88, 0, 254);
+        stack
+            .add_route(interface, new_peer, 32, Some(gateway))
+            .unwrap();
+        receive(&mut stack, interface, &ping);
+        let ask = transmit(&mut stack, interface).unwrap();
+        assert_eq!(ask[38..42], gateway.octets());
     }
 
     #[test]
@@ -958,6 +1082,7 @@ mod tests {
         }
         for (ip, prefix_len) in [
             (Ipv4Addr::UNSPECIFIED, 24),
+            (Ipv4Addr::new(0, 0, 0, 1), 24),
             (Ipv4Addr::BROADCAST, 32),
             (Ipv4Addr::new(224, 0, 0, 1), 24),
             (Ipv4Addr::LOCALHOST, 8),
@@ -1120,6 +1245,16 @@ mod tests {
             .add_route(interface, anywhere, 0, Some(PEER_IP))
             .unwrap();
         stack.add_address(interface, IP, 24).unwrap();
+        assert_eq!(ping(&mut stack, far), unknown);
+        assert_eq!(
+            transmit(&mut stack, interface).unwrap()[38..42],
+            PEER_IP.octets()
+        );
+        receive(
+            &mut stack,
+            interface,
+            &arp(Operation::REPLY, PEER_MAC, PEER_IP, IP),
+        );
         assert_eq!(ping(&mut stack, far), Received::Handled);
         assert_eq!(transmit(&mut stack, interface).unwrap()[..6], PEER_MAC.0);
 
@@ -1274,6 +1409,9 @@ mod tests {
         );
         let received = stack.receive(Duration::ZERO, unknown, &ARP_REQUEST);
         assert_eq!(received, Err(Error::UnknownInterface));
-        assert_eq!(transmit(&mut stack, unknown), None);
+        assert_eq!(
+            stack.transmit(Duration::ZERO, unknown, &mut []),
+            Err(Error::UnknownInterface)
+        );
     }
 }
