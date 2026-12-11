@@ -3,16 +3,19 @@
 use core::net::Ipv4Addr;
 use core::time::Duration;
 
-use barewire_packet::MacAddress;
 use barewire_packet::arp::{self, Operation};
 use barewire_packet::ethernet::{self, EtherType, Frame};
+use barewire_packet::{self as packet, MacAddress};
 
 use super::{Interface, write_header};
-use crate::counters::DropReason;
+use crate::counters::{BufferTooShort, DropReason};
 
 impl Interface {
     /// Learns the MAC address of who sent an ARP packet, and answers it if it
     /// asks for one of the interface's addresses, as in Packet Reception (RFC 826)
+    ///
+    /// A reply from a neighbor that is not in the table was not asked for, and
+    /// is dropped.
     pub(super) fn handle_arp(
         &mut self,
         now: Duration,
@@ -42,20 +45,23 @@ impl Interface {
                 Err(DropReason::NotForUs)
             };
         }
-        if is_neighbor && !is_known {
-            self.neighbors.add(now, sender_ip, sender_mac);
-        }
         if operation == Operation::REPLY {
-            return if is_neighbor {
+            return if !is_neighbor {
+                Err(DropReason::BadSource)
+            } else if is_known {
                 Ok(())
             } else {
-                Err(DropReason::BadSource)
+                Err(DropReason::Unsolicited)
             };
+        }
+        if is_neighbor && !is_known {
+            self.neighbors.add(now, sender_ip, sender_mac);
         }
 
         let sender = (self.config.mac, target_ip);
         let payload = self.add_reply(sender_mac, EtherType::ARP, arp::LEN)?;
-        write_arp(payload, Operation::REPLY, sender, (sender_mac, sender_ip))
+        write_arp(payload, Operation::REPLY, sender, (sender_mac, sender_ip))?;
+        Ok(())
     }
 
     /// Writes the next ARP request that is due at the start of `buffer`, and
@@ -66,7 +72,7 @@ impl Interface {
         &mut self,
         now: Duration,
         buffer: &mut [u8],
-    ) -> Option<Result<usize, DropReason>> {
+    ) -> Option<Result<usize, BufferTooShort>> {
         loop {
             let (ip, mac) = self.neighbors.next_ask(now)?;
             let Some(address) = self.address_for(ip) else {
@@ -86,9 +92,9 @@ impl Interface {
         destination: MacAddress,
         address: Ipv4Addr,
         ip: Ipv4Addr,
-    ) -> Result<usize, DropReason> {
+    ) -> Result<usize, BufferTooShort> {
         let len = ethernet::HEADER_LEN + arp::LEN;
-        let frame = buffer.get_mut(..len).ok_or(DropReason::BufferTooShort)?;
+        let frame = buffer.get_mut(..len).ok_or(BufferTooShort)?;
         write_header(frame, destination, self.config.mac, EtherType::ARP)?;
         let sender = (self.config.mac, address);
         let target = (MacAddress([0; 6]), ip); // its MAC is what the request asks for
@@ -104,7 +110,7 @@ fn write_arp(
     operation: Operation,
     (sender_mac, sender_ip): (MacAddress, Ipv4Addr),
     (target_mac, target_ip): (MacAddress, Ipv4Addr),
-) -> Result<(), DropReason> {
+) -> Result<(), packet::Error> {
     let mut packet = arp::Packet::new(packet)?;
     packet.set_ethernet_ipv4();
     packet.set_operation(operation);

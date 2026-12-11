@@ -66,8 +66,9 @@ pub fn run<D: Device, W: Write>(
             let now = clock();
             let line = frame_line(now, "in", frame.as_ref());
             match stack.receive(now, interface, frame.as_ref()) {
-                Received::Handled => writeln!(out, "{line}")?,
-                Received::Dropped(reason) => writeln!(out, "{line} (dropped: {reason:?})")?,
+                Ok(Received::Handled) => writeln!(out, "{line}")?,
+                Ok(Received::Dropped(reason)) => writeln!(out, "{line} (dropped: {reason:?})")?,
+                Err(err) => return Err(io::Error::new(io::ErrorKind::InvalidInput, err)),
             }
         }
 

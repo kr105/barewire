@@ -3,7 +3,7 @@
 use alloc::collections::{TryReserveError, VecDeque};
 use alloc::vec::Vec;
 
-use crate::counters::DropReason;
+use crate::counters::BufferTooShort;
 
 /// The replies of an interface that wait to be sent
 ///
@@ -53,7 +53,7 @@ impl Replies {
     /// length, or why it is dropped
     ///
     /// Returns `None` if none waits.
-    pub(crate) fn send(&mut self, buffer: &mut [u8]) -> Option<Result<usize, DropReason>> {
+    pub(crate) fn send(&mut self, buffer: &mut [u8]) -> Option<Result<usize, BufferTooShort>> {
         let reply = self.waiting.pop_front()?;
         let len = reply.len();
         let result = match buffer.get_mut(..len) {
@@ -61,7 +61,7 @@ impl Replies {
                 buffer.copy_from_slice(&reply);
                 Ok(len)
             }
-            None => Err(DropReason::BufferTooShort),
+            None => Err(BufferTooShort),
         };
         self.free.push(reply);
         Some(result)

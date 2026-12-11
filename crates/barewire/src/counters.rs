@@ -26,6 +26,8 @@ pub struct Drops {
     pub not_for_us: u64,
     /// Received, but of a protocol or a kind that the stack does not handle
     pub unsupported: u64,
+    /// Received, but as an answer to a request that the stack did not make
+    pub unsolicited: u64,
     /// Not answered, because no route reaches the destination
     pub no_route: u64,
     /// Not answered, because the MAC address to reply to was not known
@@ -40,7 +42,7 @@ pub struct Drops {
     pub reconfigured: u64,
 }
 
-/// Why a frame was dropped
+/// Why a received frame was dropped, as its counter in [`Drops`] describes
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[allow(missing_docs)] // described in `Drops`
 pub enum DropReason {
@@ -49,14 +51,11 @@ pub enum DropReason {
     BadSource,
     NotForUs,
     Unsupported,
+    Unsolicited,
     NoRoute,
     UnknownNeighbor,
     ReplyTooLong,
     NoReplySlot,
-    BufferTooShort,
-    Reconfigured,
-    /// Received through an interface that the stack does not have
-    UnknownInterface,
 }
 
 /// A frame that cannot be viewed as a packet is malformed
@@ -66,9 +65,20 @@ impl From<packet::Error> for DropReason {
     }
 }
 
+/// A frame to send did not fit the buffer to write it in
+pub(crate) struct BufferTooShort;
+
+/// Writing an Ethernet header or an ARP packet fails only if its buffer is too
+/// short
+impl From<packet::Error> for BufferTooShort {
+    fn from(_: packet::Error) -> Self {
+        Self
+    }
+}
+
 impl Counters {
-    /// Counts `frames` frames dropped
-    pub(crate) fn count_drops(&mut self, reason: DropReason, frames: u64) {
+    /// Counts a received frame dropped
+    pub(crate) fn count_drop(&mut self, reason: DropReason) {
         let drops = &mut self.drops;
         let counter = match reason {
             DropReason::Malformed => &mut drops.malformed,
@@ -76,14 +86,12 @@ impl Counters {
             DropReason::BadSource => &mut drops.bad_source,
             DropReason::NotForUs => &mut drops.not_for_us,
             DropReason::Unsupported => &mut drops.unsupported,
+            DropReason::Unsolicited => &mut drops.unsolicited,
             DropReason::NoRoute => &mut drops.no_route,
             DropReason::UnknownNeighbor => &mut drops.unknown_neighbor,
             DropReason::ReplyTooLong => &mut drops.reply_too_long,
             DropReason::NoReplySlot => &mut drops.no_reply_slot,
-            DropReason::BufferTooShort => &mut drops.buffer_too_short,
-            DropReason::Reconfigured => &mut drops.reconfigured,
-            DropReason::UnknownInterface => return, // no interface to count it
         };
-        *counter += frames;
+        *counter += 1;
     }
 }

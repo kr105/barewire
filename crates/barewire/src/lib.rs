@@ -30,11 +30,11 @@ pub enum Error {
     OutOfMemory,
     /// The stack has no such interface
     UnknownInterface,
+    /// The address cannot be assigned to an interface
+    InvalidAddress,
     /// The prefix is longer than the address, 0 for an address, or too short for
     /// a route's network
     InvalidPrefix,
-    /// The interface already has a route with that prefix
-    RouteExists,
 }
 
 impl fmt::Display for Error {
@@ -42,8 +42,8 @@ impl fmt::Display for Error {
         match self {
             Self::OutOfMemory => f.write_str("out of memory"),
             Self::UnknownInterface => f.write_str("unknown interface"),
+            Self::InvalidAddress => f.write_str("invalid address"),
             Self::InvalidPrefix => f.write_str("invalid prefix"),
-            Self::RouteExists => f.write_str("route already exists"),
         }
     }
 }

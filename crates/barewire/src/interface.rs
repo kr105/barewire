@@ -3,13 +3,13 @@
 use core::net::Ipv4Addr;
 use core::time::Duration;
 
-use barewire_packet::MacAddress;
 use barewire_packet::ethernet::{self, EtherType, Frame};
+use barewire_packet::{self as packet, MacAddress};
 
-use crate::counters::{Counters, DropReason};
+use crate::counters::{BufferTooShort, Counters, DropReason};
 use crate::neighbors::Neighbors;
 use crate::replies::Replies;
-use crate::routes::{Route, Routes};
+use crate::routes::{Route, Routes, is_special};
 use crate::{Error, Received, Seed};
 
 mod arp;
@@ -70,8 +70,7 @@ impl Interface {
     /// neighbors that no longer fit
     pub(crate) fn configure(&mut self, config: InterfaceConfig) -> Result<(), Error> {
         let replies = config.reserve_replies()?;
-        let waiting = self.replies.waiting() as u64;
-        self.counters.count_drops(DropReason::Reconfigured, waiting);
+        self.counters.drops.reconfigured += self.replies.waiting() as u64;
         self.replies = replies;
         self.neighbors
             .configure(config.max_neighbors, config.confirm_neighbors_after);
@@ -94,17 +93,17 @@ impl Interface {
         self.routes.remove_address(ip);
     }
 
-    /// Adds a route through a gateway
+    /// Adds a route, directly on the link or through a gateway
     pub(crate) fn add_route(
         &mut self,
         network: Ipv4Addr,
         prefix_len: u8,
-        gateway: Ipv4Addr,
+        gateway: Option<Ipv4Addr>,
     ) -> Result<(), Error> {
         self.routes.add_route(network, prefix_len, gateway)
     }
 
-    /// Removes a route through a gateway, if the interface has it
+    /// Removes an explicit route, if the interface has it
     pub(crate) fn remove_route(&mut self, network: Ipv4Addr, prefix_len: u8) -> Result<(), Error> {
         self.routes.remove_route(network, prefix_len)
     }
@@ -114,44 +113,41 @@ impl Interface {
         self.routes.is_own(ip)
     }
 
-    /// Returns the interface's address in the network of `ip`, if `ip` can be a
-    /// neighbor
+    /// Returns `true` if `ip` can be the address of another host: one that
+    /// packets come from and go to (RFC 1122, section 3.2.1.3)
+    fn can_be_another_host(&self, ip: Ipv4Addr) -> bool {
+        !is_special(ip) && !self.routes.is_own(ip) && !self.routes.is_reserved(ip)
+    }
+
+    /// Returns the interface's address to use when talking to `ip`, if `ip` can
+    /// be a neighbor
     fn address_for(&self, ip: Ipv4Addr) -> Option<Ipv4Addr> {
-        if is_special(ip) {
+        if !self.can_be_another_host(ip) {
             return None;
         }
         match self.routes.find(ip) {
-            Some(Route::Connected { source }) => Some(source),
+            Some(Route::OnLink { source }) => Some(source),
             _ => None,
         }
     }
 
-    /// Returns `true` if `ip` can be a neighbor: a host in one of the
-    /// interface's networks
+    /// Returns `true` if `ip` can be a neighbor: a host reached directly on the
+    /// link
     fn is_neighbor(&self, ip: Ipv4Addr) -> bool {
         self.address_for(ip).is_some()
     }
 
-    /// Returns the route back to `ip`, if a packet can come from it (RFC 1122,
-    /// section 3.2.1.3)
-    fn route_back(&self, ip: Ipv4Addr) -> Result<Option<Route>, DropReason> {
-        if is_special(ip) {
-            return Err(DropReason::BadSource);
+    /// Returns the neighbor that a packet for `ip` goes to: `ip` itself if it
+    /// is reached directly on the link, or else the gateway (RFC 1122, section
+    /// 3.3.1.1)
+    fn next_hop(&self, ip: Ipv4Addr) -> Option<Ipv4Addr> {
+        if !self.can_be_another_host(ip) {
+            return None;
         }
-        match self.routes.find(ip) {
-            Some(Route::Own | Route::Reserved) => Err(DropReason::BadSource),
-            route => Ok(route),
-        }
-    }
-
-    /// Returns the neighbor that a packet for `ip`, which `route` reaches, goes
-    /// to: `ip` itself if it is in one of the interface's networks, or else the
-    /// gateway (RFC 1122, section 3.3.1.1)
-    fn next_hop(&self, ip: Ipv4Addr, route: Option<Route>) -> Option<Ipv4Addr> {
-        match route? {
-            Route::Connected { .. } if !is_special(ip) => Some(ip),
+        match self.routes.find(ip)? {
+            Route::OnLink { .. } => Some(ip),
             Route::Gateway(gateway) if self.is_neighbor(gateway) => Some(gateway),
-            _ => None,
+            Route::Gateway(_) => None,
         }
     }
 
@@ -161,7 +157,7 @@ impl Interface {
         match self.handle(now, frame) {
             Ok(()) => Received::Handled,
             Err(reason) => {
-                self.counters.count_drops(reason, 1);
+                self.counters.count_drop(reason);
                 Received::Dropped(reason)
             }
         }
@@ -176,7 +172,7 @@ impl Interface {
                     self.counters.sent += 1;
                     return Some(len);
                 }
-                Err(reason) => self.counters.count_drops(reason, 1),
+                Err(BufferTooShort) => self.counters.drops.buffer_too_short += 1,
             }
         }
         None
@@ -188,7 +184,7 @@ impl Interface {
         &mut self,
         now: Duration,
         buffer: &mut [u8],
-    ) -> Option<Result<usize, DropReason>> {
+    ) -> Option<Result<usize, BufferTooShort>> {
         self.replies
             .send(buffer)
             .or_else(|| self.send_arp_request(now, buffer))
@@ -238,19 +234,13 @@ impl Interface {
     }
 }
 
-/// Returns `true` if no host can have `ip` in any network: the unspecified,
-/// broadcast, multicast and loopback addresses (RFC 1122, section 3.2.1.3)
-fn is_special(ip: Ipv4Addr) -> bool {
-    ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast() || ip.is_loopback()
-}
-
 /// Writes the Ethernet header of a frame
 fn write_header(
     frame: &mut [u8],
     destination: MacAddress,
     source: MacAddress,
     ethertype: EtherType,
-) -> Result<(), DropReason> {
+) -> Result<(), packet::Error> {
     let mut frame = Frame::new(frame)?;
     frame.set_destination(destination);
     frame.set_source(source);

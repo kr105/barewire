@@ -249,7 +249,7 @@ mod tests {
     }
 
     #[test]
-    fn waits_no_longer_than_the_timeout() {
+    fn waits_at_least_the_timeout() {
         let (mut a, b) = UnixStream::pair().unwrap(); // any descriptor will do
         let timeout = Duration::from_micros(20_500);
         let start = Instant::now();

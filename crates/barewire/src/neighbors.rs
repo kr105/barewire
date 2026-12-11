@@ -102,9 +102,15 @@ impl Neighbors {
         true
     }
 
-    /// Adds a neighbor that is not in the table
+    /// Adds a neighbor that is not in the table, if there is room
+    ///
+    /// With the table full, only a neighbor that was never confirmed, or one
+    /// that has to be confirmed again, makes room. Otherwise, a flood of ARP
+    /// requests could push active neighbors out.
     pub(crate) fn add(&mut self, now: Duration, ip: Ipv4Addr, mac: MacAddress) {
-        self.insert(ip, Some((mac, now)));
+        if self.can_add_another(now) {
+            self.insert(ip, Some((mac, now)));
+        }
     }
 
     /// Forgets a neighbor
@@ -146,8 +152,21 @@ impl Neighbors {
     /// makes room. Otherwise, the ones in use would push each other out,
     /// flooding with ARP (RFC 1122, section 2.3.2.1).
     fn can_ask_for_another(&self, now: Duration) -> bool {
-        let oldest = || self.table.get(&self.by_age.first?);
-        self.table.len() < self.max || oldest().is_some_and(|oldest| self.is_old(oldest, now))
+        self.table.len() < self.max || self.oldest().is_some_and(|oldest| self.is_old(oldest, now))
+    }
+
+    /// Returns `true` if there is room to add a confirmed neighbor not in the
+    /// table
+    fn can_add_another(&self, now: Duration) -> bool {
+        self.table.len() < self.max
+            || self
+                .oldest()
+                .is_some_and(|oldest| oldest.known.is_none() || self.is_old(oldest, now))
+    }
+
+    /// Returns the first neighbor in `by_age`, the one to forget first
+    fn oldest(&self) -> Option<&Neighbor> {
+        self.table.get(&self.by_age.first?)
     }
 
     /// Returns `true` if a neighbor is known, but has to be confirmed again
@@ -170,14 +189,11 @@ impl Neighbors {
     ///
     /// Returns `false` if it does not fit, or there is not enough memory.
     fn insert(&mut self, ip: Ipv4Addr, known: Option<(MacAddress, Duration)>) -> bool {
-        if self.max == 0 {
+        if self.max == 0 || self.table.try_reserve(1).is_err() {
             return false;
         }
         if self.table.len() >= self.max {
             self.forget_oldest();
-        }
-        if self.table.try_reserve(1).is_err() {
-            return false;
         }
         let neighbor = Neighbor {
             known,
