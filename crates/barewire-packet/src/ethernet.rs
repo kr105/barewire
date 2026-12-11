@@ -80,7 +80,9 @@ impl<T: AsRef<[u8]>> Frame<T> {
         if buffer.as_ref().len() < HEADER_LEN {
             return Err(Error::Truncated);
         }
-        Ok(Self { buffer })
+        Ok(Self {
+            buffer,
+        })
     }
 
     /// Consumes the view and returns the underlying buffer
@@ -149,14 +151,7 @@ impl<T: AsRef<[u8]> + AsMut<[u8]>> Frame<T> {
 
 impl<T: AsRef<[u8]>> fmt::Display for Frame<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{} -> {}, {}, {} bytes",
-            self.source(),
-            self.destination(),
-            self.ethertype(),
-            self.payload().len()
-        )
+        write!(f, "{} -> {}, {}, {} bytes", self.source(), self.destination(), self.ethertype(), self.payload().len())
     }
 }
 
@@ -219,10 +214,7 @@ mod tests {
         assert_eq!(frame.source(), SRC);
         assert_eq!(frame.ethertype(), EtherType::ARP);
         assert_eq!(frame.payload().len(), 46); // 28 of ARP + 18 of padding: not trimmed
-        assert_eq!(
-            frame.payload()[..8],
-            [0x00, 0x01, 0x08, 0x00, 0x06, 0x04, 0x00, 0x01]
-        );
+        assert_eq!(frame.payload()[..8], [0x00, 0x01, 0x08, 0x00, 0x06, 0x04, 0x00, 0x01]);
     }
 
     #[test]

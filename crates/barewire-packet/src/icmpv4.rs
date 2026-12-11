@@ -60,7 +60,9 @@ impl<T: AsRef<[u8]>> Message<T> {
         if buffer.as_ref().len() < HEADER_LEN {
             return Err(Error::Truncated);
         }
-        Ok(Self { buffer })
+        Ok(Self {
+            buffer,
+        })
     }
 
     /// Consumes the view and returns the underlying buffer
@@ -233,15 +235,10 @@ impl<T: AsRef<[u8]>> fmt::Display for Message<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message_type = self.message_type();
         match message_type {
-            MessageType::ECHO_REQUEST | MessageType::ECHO_REPLY => write!(
-                f,
-                "{message_type}, id {}, seq {}",
-                self.echo_identifier(),
-                self.echo_sequence()
-            ),
-            MessageType::DESTINATION_UNREACHABLE
-            | MessageType::TIME_EXCEEDED
-            | MessageType::PARAMETER_PROBLEM => {
+            MessageType::ECHO_REQUEST | MessageType::ECHO_REPLY => {
+                write!(f, "{message_type}, id {}, seq {}", self.echo_identifier(), self.echo_sequence())
+            }
+            MessageType::DESTINATION_UNREACHABLE | MessageType::TIME_EXCEEDED | MessageType::PARAMETER_PROBLEM => {
                 write!(f, "{message_type}, code {}", self.code())?;
                 if message_type == MessageType::DESTINATION_UNREACHABLE
                     && self.code() == FRAGMENTATION_NEEDED
@@ -379,10 +376,7 @@ mod tests {
         let message = Message::new(&ECHO_REQUEST[..]).unwrap();
         assert_eq!(message.message_type(), MessageType::ECHO_REQUEST);
         assert_eq!(message.checksum(), 0x0634);
-        assert_eq!(
-            (message.echo_identifier(), message.echo_sequence()),
-            (0x1234, 2)
-        );
+        assert_eq!((message.echo_identifier(), message.echo_sequence()), (0x1234, 2));
         assert_eq!(message.payload(), b"barewire!");
         assert!(message.verify_checksum());
         let mut corrupted = ECHO_REQUEST;
@@ -401,10 +395,7 @@ mod tests {
         assert_eq!(quoted.protocol(), IpProtocol::TCP);
         assert_eq!(quoted.source(), Ipv4Addr::new(10, 77, 0, 2));
         assert_eq!(quoted.destination(), Ipv4Addr::new(192, 0, 2, 80));
-        assert_eq!(
-            quoted.payload(),
-            [0xc0, 0x00, 0x01, 0xbb, 0x01, 0x02, 0x03, 0x04]
-        );
+        assert_eq!(quoted.payload(), [0xc0, 0x00, 0x01, 0xbb, 0x01, 0x02, 0x03, 0x04]);
     }
 
     // Emission
@@ -429,9 +420,7 @@ mod tests {
         message.set_message_type(MessageType::DESTINATION_UNREACHABLE);
         message.set_code(FRAGMENTATION_NEEDED);
         message.set_next_hop_mtu(1400);
-        message
-            .payload_mut()
-            .copy_from_slice(&TOO_BIG[HEADER_LEN..]);
+        message.payload_mut().copy_from_slice(&TOO_BIG[HEADER_LEN..]);
         message.fill_checksum();
         assert_eq!(buf, TOO_BIG);
 
@@ -445,10 +434,7 @@ mod tests {
         assert_eq!(message.problem_pointer(), 20);
         assert_eq!(buf[4..HEADER_LEN], [20, 0, 0, 0]);
 
-        assert_eq!(
-            Message::init(&mut [0u8; 7][..]).unwrap_err(),
-            Error::Truncated
-        );
+        assert_eq!(Message::init(&mut [0u8; 7][..]).unwrap_err(), Error::Truncated);
         assert!(Message::init(&mut [0u8; 8][..]).is_ok());
     }
 }

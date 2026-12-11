@@ -37,10 +37,7 @@ pub struct InterfaceConfig {
 impl InterfaceConfig {
     /// Reserves the memory of the replies
     fn reserve_replies(&self) -> Result<Replies, Error> {
-        let slot_len = self
-            .mtu
-            .checked_add(ethernet::HEADER_LEN)
-            .ok_or(Error::OutOfMemory)?;
+        let slot_len = self.mtu.checked_add(ethernet::HEADER_LEN).ok_or(Error::OutOfMemory)?;
         Replies::new(self.reply_slots, slot_len).map_err(|_| Error::OutOfMemory)
     }
 }
@@ -72,8 +69,7 @@ impl Interface {
         let replies = config.reserve_replies()?;
         self.counters.drops.reconfigured += self.replies.waiting() as u64;
         self.replies = replies;
-        self.neighbors
-            .configure(config.max_neighbors, config.confirm_neighbors_after);
+        self.neighbors.configure(config.max_neighbors, config.confirm_neighbors_after);
         self.config = config;
         Ok(())
     }
@@ -150,14 +146,8 @@ impl Interface {
 
     /// Writes the next frame to send, or returns why it is dropped: first the
     /// replies, then the ARP requests
-    fn next_frame(
-        &mut self,
-        now: Duration,
-        buffer: &mut [u8],
-    ) -> Option<Result<usize, BufferTooShort>> {
-        self.replies
-            .send(buffer)
-            .or_else(|| self.send_arp_request(now, buffer))
+    fn next_frame(&mut self, now: Duration, buffer: &mut [u8]) -> Option<Result<usize, BufferTooShort>> {
+        self.replies.send(buffer).or_else(|| self.send_arp_request(now, buffer))
     }
 
     /// Returns when `transmit` has something to send, even if nothing arrives
@@ -205,10 +195,7 @@ impl Interface {
         payload_len: usize,
     ) -> Result<&mut [u8], DropReason> {
         self.check_reply(payload_len)?;
-        let frame = self
-            .replies
-            .add(ethernet::HEADER_LEN + payload_len)
-            .ok_or(DropReason::NoReplySlot)?;
+        let frame = self.replies.add(ethernet::HEADER_LEN + payload_len).ok_or(DropReason::NoReplySlot)?;
         write_header(frame, destination, self.config.mac, ethertype)?;
         Ok(&mut frame[ethernet::HEADER_LEN..])
     }

@@ -54,10 +54,7 @@ impl TapDevice {
     /// process has it open.
     pub fn open(name: &str) -> io::Result<Self> {
         let field = interface_name(name)?;
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .open(CLONE_DEVICE)?;
+        let file = OpenOptions::new().read(true).write(true).open(CLONE_DEVICE)?;
         attach(&file, field)?;
         Ok(Self {
             name: name.to_string(),
@@ -75,9 +72,7 @@ impl TapDevice {
     /// [`io::ErrorKind::InvalidData`] if what is there is not a number.
     pub fn mtu(&self) -> io::Result<usize> {
         let mtu = fs::read_to_string(format!("/sys/class/net/{}/mtu", self.name))?;
-        mtu.trim_end()
-            .parse()
-            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+        mtu.trim_end().parse().map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
     }
 }
 
@@ -105,10 +100,7 @@ impl Device for TapDevice {
 /// that would end it early
 fn interface_name(name: &str) -> io::Result<[c_char; IFNAMSIZ]> {
     if name.is_empty() || name.len() >= IFNAMSIZ || name.contains('\0') {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "an interface name has 1 to 15 bytes and no NUL",
-        ));
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "an interface name has 1 to 15 bytes and no NUL"));
     }
     let mut field = [0; IFNAMSIZ];
     for (dst, &byte) in field.iter_mut().zip(name.as_bytes()) {
@@ -184,10 +176,7 @@ fn wait_readable(fd: BorrowedFd<'_>, timeout: Option<Duration>) -> io::Result<bo
 /// removes it.
 fn require_persistent(flags: c_short) -> io::Result<()> {
     if c_int::from(flags) & libc::IFF_PERSIST == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "no TAP device has this name",
-        ));
+        return Err(io::Error::new(io::ErrorKind::NotFound, "no TAP device has this name"));
     }
     Ok(())
 }
@@ -223,18 +212,12 @@ mod tests {
 
     #[test]
     fn empty_name_is_refused() {
-        assert_eq!(
-            interface_name("").unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
+        assert_eq!(interface_name("").unwrap_err().kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]
     fn name_with_nul_is_refused() {
-        assert_eq!(
-            interface_name("tap\0x").unwrap_err().kind(),
-            io::ErrorKind::InvalidInput
-        );
+        assert_eq!(interface_name("tap\0x").unwrap_err().kind(), io::ErrorKind::InvalidInput);
     }
 
     #[test]

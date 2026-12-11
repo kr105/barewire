@@ -66,19 +66,13 @@ pub fn run<D: Device, W: Write>(
         if let Some(frame) = device.receive(timeout)? {
             let now = clock();
             let line = frame_line(now, "in", frame.as_ref());
-            match stack
-                .receive(now, interface, frame.as_ref())
-                .map_err(invalid)?
-            {
+            match stack.receive(now, interface, frame.as_ref()).map_err(invalid)? {
                 Received::Handled => writeln!(out, "{line}")?,
                 Received::Dropped(reason) => writeln!(out, "{line} (dropped: {reason:?})")?,
             }
         }
 
-        while let Some(len) = stack
-            .transmit(clock(), interface, &mut buffer)
-            .map_err(invalid)?
-        {
+        while let Some(len) = stack.transmit(clock(), interface, &mut buffer).map_err(invalid)? {
             let frame = &buffer[..len];
             device.send(frame)?;
             writeln!(out, "{}", frame_line(clock(), "out", frame))?;

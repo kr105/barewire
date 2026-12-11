@@ -17,11 +17,7 @@ const TTL: u8 = 64;
 impl Interface {
     /// Handles an IPv4 packet, if it is a whole one for one of the interface's
     /// addresses
-    pub(super) fn handle_ipv4(
-        &mut self,
-        now: Duration,
-        frame: &Frame<&[u8]>,
-    ) -> Result<(), DropReason> {
+    pub(super) fn handle_ipv4(&mut self, now: Duration, frame: &Frame<&[u8]>) -> Result<(), DropReason> {
         // A packet for one host does not travel in a broadcast (RFC 1122,
         // section 3.3.6)
         if frame.destination() != self.config.mac {
@@ -47,11 +43,7 @@ impl Interface {
     }
 
     /// Answers a ping
-    fn handle_icmpv4(
-        &mut self,
-        now: Duration,
-        packet: &ipv4::Packet<&[u8]>,
-    ) -> Result<(), DropReason> {
+    fn handle_icmpv4(&mut self, now: Duration, packet: &ipv4::Packet<&[u8]>) -> Result<(), DropReason> {
         let request = icmpv4::Message::new(packet.payload())?;
         if !request.verify_checksum() {
             return Err(DropReason::BadChecksum);
@@ -60,16 +52,10 @@ impl Interface {
             return Err(DropReason::Unsupported);
         }
 
-        let next_hop = self
-            .routes
-            .next_hop(packet.source())
-            .ok_or(DropReason::NoRoute)?;
+        let next_hop = self.routes.next_hop(packet.source()).ok_or(DropReason::NoRoute)?;
         let len = ipv4::MIN_HEADER_LEN + packet.payload().len();
         self.check_reply(len)?;
-        let destination = self
-            .neighbors
-            .find(now, next_hop)
-            .ok_or(DropReason::UnknownNeighbor)?;
+        let destination = self.neighbors.find(now, next_hop).ok_or(DropReason::UnknownNeighbor)?;
         let payload = self.add_reply(destination, EtherType::IPV4, len)?;
         let mut reply = ipv4::Packet::init(payload)?;
         // A packet that is never fragmented needs no identification (RFC 6864)

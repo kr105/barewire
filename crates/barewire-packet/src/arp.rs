@@ -59,7 +59,9 @@ impl<T: AsRef<[u8]>> Packet<T> {
         if buffer.as_ref().len() < LEN {
             return Err(Error::Truncated);
         }
-        Ok(Self { buffer })
+        Ok(Self {
+            buffer,
+        })
     }
 
     /// Consumes the view and returns the underlying buffer

@@ -11,7 +11,9 @@ use crate::{Error, Seed};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Route {
     /// Reached directly on the link, from `source`
-    OnLink { source: Ipv4Addr },
+    OnLink {
+        source: Ipv4Addr,
+    },
     /// Reached through a gateway
     Gateway(Ipv4Addr),
 }
@@ -73,7 +75,10 @@ impl Address {
         if prefix_len == 0 || prefix_len > 32 {
             return Err(Error::InvalidPrefix);
         }
-        let address = Self { ip, prefix_len };
+        let address = Self {
+            ip,
+            prefix_len,
+        };
         if is_special(ip) || ends(address.network()).any(|end| end == ip) {
             return Err(Error::InvalidAddress);
         }
@@ -107,7 +112,11 @@ fn route_prefix(network: Ipv4Addr, prefix_len: u8) -> Result<Prefix, Error> {
 fn ends((prefix_len, bits): Prefix) -> impl Iterator<Item = Ipv4Addr> {
     let first = Ipv4Addr::from_bits(bits);
     let last = Ipv4Addr::from_bits(bits | !mask(prefix_len));
-    let reserved = if prefix_len < 31 { 2 } else { 0 };
+    let reserved = if prefix_len < 31 {
+        2
+    } else {
+        0
+    };
     [first, last].into_iter().take(reserved)
 }
 
@@ -146,7 +155,9 @@ impl Routes {
             return None;
         }
         match self.find(ip) {
-            Some(Route::OnLink { source }) => Some(source),
+            Some(Route::OnLink {
+                source,
+            }) => Some(source),
             _ => None,
         }
     }
@@ -165,7 +176,9 @@ impl Routes {
             return None;
         }
         match self.find(ip)? {
-            Route::OnLink { .. } => Some(ip),
+            Route::OnLink {
+                ..
+            } => Some(ip),
             Route::Gateway(gateway) if self.is_neighbor(gateway) => Some(gateway),
             Route::Gateway(_) => None,
         }
@@ -190,13 +203,17 @@ impl Routes {
             let prefix = (prefix_len, ip.to_bits() & mask(prefix_len));
             if let Some(entry) = self.prefixes.get(&prefix) {
                 if let Some(source) = entry.connected {
-                    return Some(Route::OnLink { source });
+                    return Some(Route::OnLink {
+                        source,
+                    });
                 }
                 if let Some(explicit) = entry.explicit {
                     return match explicit {
                         Explicit::OnLink => {
                             let source = self.addresses.first()?.ip;
-                            Some(Route::OnLink { source })
+                            Some(Route::OnLink {
+                                source,
+                            })
                         }
                         Explicit::Gateway(gateway) => Some(Route::Gateway(gateway)),
                     };
@@ -212,14 +229,10 @@ impl Routes {
         if self.addresses.contains(&new) {
             return Ok(());
         }
-        self.addresses
-            .try_reserve(1)
-            .map_err(|_| Error::OutOfMemory)?;
+        self.addresses.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
         // the address itself, and the first and the last of its network
         self.ips.try_reserve(3).map_err(|_| Error::OutOfMemory)?;
-        self.prefixes
-            .try_reserve(1)
-            .map_err(|_| Error::OutOfMemory)?;
+        self.prefixes.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
 
         self.remove_address(ip); // it had another prefix
         self.addresses.push(new);
@@ -253,11 +266,7 @@ impl Routes {
         }
         let network = address.network();
         // the one of the network that was added first, if any is left
-        let next_source = self
-            .addresses
-            .iter()
-            .find(|other| other.network() == network)
-            .map(|other| other.ip);
+        let next_source = self.addresses.iter().find(|other| other.network() == network).map(|other| other.ip);
         self.change_prefix(network, |entry| {
             if entry.connected == Some(ip) {
                 entry.connected = next_source;
@@ -281,9 +290,7 @@ impl Routes {
             entry.explicit = Some(explicit);
             return Ok(());
         }
-        self.prefixes
-            .try_reserve(1)
-            .map_err(|_| Error::OutOfMemory)?;
+        self.prefixes.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
         self.change_prefix(prefix, |entry| entry.explicit = Some(explicit));
         Ok(())
     }

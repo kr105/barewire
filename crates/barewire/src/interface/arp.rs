@@ -16,18 +16,13 @@ impl Interface {
     ///
     /// A reply from a neighbor that is not in the table was not asked for, and
     /// is dropped.
-    pub(super) fn handle_arp(
-        &mut self,
-        now: Duration,
-        frame: &Frame<&[u8]>,
-    ) -> Result<(), DropReason> {
+    pub(super) fn handle_arp(&mut self, now: Duration, frame: &Frame<&[u8]>) -> Result<(), DropReason> {
         if frame.destination() != self.config.mac && !frame.destination().is_broadcast() {
             return Err(DropReason::NotForUs);
         }
         let packet = arp::Packet::new(frame.payload())?;
         let operation = packet.operation();
-        if !packet.is_ethernet_ipv4() || !matches!(operation, Operation::REQUEST | Operation::REPLY)
-        {
+        if !packet.is_ethernet_ipv4() || !matches!(operation, Operation::REQUEST | Operation::REPLY) {
             return Err(DropReason::Unsupported);
         }
         let (sender_mac, sender_ip) = (packet.sender_mac(), packet.sender_ip());
