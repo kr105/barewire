@@ -1,4 +1,5 @@
-//! The interfaces of the stack
+//! The interfaces of the stack: the link, its neighbors, and the frames that
+//! wait to be sent
 
 use core::net::Ipv4Addr;
 use core::time::Duration;
@@ -9,11 +10,10 @@ use barewire_packet::{self as packet, MacAddress};
 use crate::counters::{BufferTooShort, Counters, DropReason};
 use crate::neighbors::Neighbors;
 use crate::replies::Replies;
-use crate::routes::Routes;
+use crate::routes::InterfaceRoutes;
 use crate::{Error, Received, Seed};
 
 mod arp;
-mod ipv4;
 
 /// How an interface is configured
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,7 +45,6 @@ impl InterfaceConfig {
 /// An interface, through which the stack receives and sends frames
 pub(crate) struct Interface {
     config: InterfaceConfig,
-    routes: Routes,
     neighbors: Neighbors,
     replies: Replies,
     counters: Counters,
@@ -56,7 +55,6 @@ impl Interface {
     pub(crate) fn new(config: InterfaceConfig, seed: Seed) -> Result<Self, Error> {
         Ok(Self {
             config,
-            routes: Routes::new(seed),
             neighbors: Neighbors::new(config.max_neighbors, config.confirm_neighbors_after, seed),
             replies: config.reserve_replies()?,
             counters: Counters::default(),
@@ -80,48 +78,54 @@ impl Interface {
         &self.counters
     }
 
-    /// Adds an address, or changes its prefix if the interface already has it
-    pub(crate) fn add_address(&mut self, ip: Ipv4Addr, prefix_len: u8) -> Result<(), Error> {
-        self.routes.add_address(ip, prefix_len)?;
-        self.forget_unreachable_neighbors();
-        Ok(())
-    }
-
-    /// Removes an address, if the interface has it
-    pub(crate) fn remove_address(&mut self, ip: Ipv4Addr) {
-        self.routes.remove_address(ip);
-        self.forget_unreachable_neighbors();
-    }
-
-    /// Adds a route, directly on the link or through a gateway
-    pub(crate) fn add_route(
-        &mut self,
-        network: Ipv4Addr,
-        prefix_len: u8,
-        gateway: Option<Ipv4Addr>,
-    ) -> Result<(), Error> {
-        self.routes.add_route(network, prefix_len, gateway)?;
-        self.forget_unreachable_neighbors();
-        Ok(())
-    }
-
-    /// Removes an explicit route, if the interface has it
-    pub(crate) fn remove_route(&mut self, network: Ipv4Addr, prefix_len: u8) -> Result<(), Error> {
-        self.routes.remove_route(network, prefix_len)?;
-        self.forget_unreachable_neighbors();
-        Ok(())
+    /// Forgets a neighbor, if it knows it
+    pub(crate) fn forget_neighbor(&mut self, ip: Ipv4Addr) {
+        self.neighbors.forget(ip);
     }
 
     /// Forgets every neighbor that is no longer reached directly on the link
-    fn forget_unreachable_neighbors(&mut self) {
-        let routes = &self.routes;
+    pub(crate) fn forget_unreachable_neighbors(&mut self, routes: InterfaceRoutes<'_>) {
         self.neighbors.retain(|ip| routes.is_neighbor(ip));
     }
 
-    /// Handles a frame that arrived
-    pub(crate) fn receive(&mut self, now: Duration, frame: &[u8]) -> Received {
+    /// Handles a frame that arrived, and returns the IPv4 packet that it
+    /// carries for the stack, if any
+    ///
+    /// ARP belongs to the link, and is answered here.
+    pub(crate) fn receive<'a>(
+        &mut self,
+        now: Duration,
+        routes: InterfaceRoutes<'_>,
+        bytes: &'a [u8],
+    ) -> Result<Option<&'a [u8]>, DropReason> {
+        let frame = Frame::new(bytes)?;
+        if frame.source().is_multicast() {
+            return Err(DropReason::BadSource);
+        }
+        match frame.ethertype() {
+            EtherType::ARP => {
+                self.handle_arp(now, routes, &frame)?;
+                Ok(None) // nothing is left for the stack
+            }
+            EtherType::IPV4 => {
+                // Only frames for its MAC: a datagram for one host that comes in a
+                // link-layer broadcast is discarded (RFC 1122, section 3.3.6), and
+                // the stack takes no IP broadcasts or multicasts
+                if frame.destination() != self.config.mac {
+                    return Err(DropReason::NotForUs);
+                }
+                // the payload, borrowed from `bytes` to outlive `frame`
+                let packet = &bytes[ethernet::HEADER_LEN..];
+                Ok(Some(packet))
+            }
+            _ => Err(DropReason::Unsupported),
+        }
+    }
+
+    /// Counts a frame that arrived, and what became of it
+    pub(crate) fn count_received(&mut self, handled: Result<(), DropReason>) -> Received {
         self.counters.received += 1;
-        match self.handle(now, frame) {
+        match handled {
             Ok(()) => Received::Handled,
             Err(reason) => {
                 self.counters.count_drop(reason);
@@ -132,8 +136,8 @@ impl Interface {
 
     /// Writes the next frame to send at the start of `buffer`, and returns its
     /// length
-    pub(crate) fn transmit(&mut self, now: Duration, buffer: &mut [u8]) -> Option<usize> {
-        while let Some(result) = self.next_frame(now, buffer) {
+    pub(crate) fn transmit(&mut self, now: Duration, routes: InterfaceRoutes<'_>, buffer: &mut [u8]) -> Option<usize> {
+        while let Some(result) = self.next_frame(now, routes, buffer) {
             match result {
                 Ok(len) => {
                     self.counters.sent += 1;
@@ -147,8 +151,15 @@ impl Interface {
 
     /// Writes the next frame to send, or returns why it is dropped: first the
     /// replies, then the ARP requests
-    fn next_frame(&mut self, now: Duration, buffer: &mut [u8]) -> Option<Result<usize, BufferTooShort>> {
-        self.replies.send(buffer).or_else(|| self.send_arp_request(now, buffer))
+    fn next_frame(
+        &mut self,
+        now: Duration,
+        routes: InterfaceRoutes<'_>,
+        buffer: &mut [u8],
+    ) -> Option<Result<usize, BufferTooShort>> {
+        self.replies
+            .send(buffer)
+            .or_else(|| self.send_arp_request(now, routes, buffer))
     }
 
     /// Returns when `transmit` has something to send, even if nothing arrives
@@ -157,19 +168,6 @@ impl Interface {
             return Some(Duration::ZERO); // now
         }
         self.neighbors.next_deadline()
-    }
-
-    /// Handles a frame, or returns why it is dropped
-    fn handle(&mut self, now: Duration, frame: &[u8]) -> Result<(), DropReason> {
-        let frame = Frame::new(frame)?;
-        if frame.source().is_multicast() {
-            return Err(DropReason::BadSource);
-        }
-        match frame.ethertype() {
-            EtherType::ARP => self.handle_arp(now, &frame),
-            EtherType::IPV4 => self.handle_ipv4(now, &frame),
-            _ => Err(DropReason::Unsupported),
-        }
     }
 
     /// Checks that a reply of `payload_len` bytes fits the MTU and has a free
@@ -202,6 +200,23 @@ impl Interface {
             .ok_or(DropReason::NoReplySlot)?;
         write_header(frame, destination, self.config.mac, ethertype)?;
         Ok(&mut frame[ethernet::HEADER_LEN..])
+    }
+
+    /// Adds an IPv4 reply of `len` bytes for `next_hop` to the ones that wait,
+    /// and returns it, to be written
+    ///
+    /// Adds nothing if the reply is longer than the MTU, or has no slot to wait
+    /// in, or if the MAC address of `next_hop` is not known yet: then it is
+    /// asked for with ARP.
+    pub(crate) fn add_ipv4_reply(
+        &mut self,
+        now: Duration,
+        next_hop: Ipv4Addr,
+        len: usize,
+    ) -> Result<&mut [u8], DropReason> {
+        self.check_reply(len)?; // first, so that no neighbor is asked for in vain
+        let destination = self.neighbors.find(now, next_hop).ok_or(DropReason::UnknownNeighbor)?;
+        self.add_reply(destination, EtherType::IPV4, len)
     }
 }
 

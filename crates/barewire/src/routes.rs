@@ -1,10 +1,13 @@
-//! The routes and addresses of an interface
+//! The routing table: the addresses of the interfaces, and the routes through
+//! them
 
 use alloc::vec::Vec;
+use core::hash::Hash;
 use core::net::Ipv4Addr;
 
 use hashbrown::HashMap;
 
+use crate::stack::InterfaceId;
 use crate::{Error, Seed};
 
 /// How an interface reaches an address
@@ -16,24 +19,41 @@ enum Route {
     Gateway(Ipv4Addr),
 }
 
-/// The addresses and routes of an interface
+/// The addresses and routes of every interface, in one table for the stack
+///
+/// An interface looks up only its own entries, as in the Strong ES Model (RFC
+/// 1122, section 3.3.4.2), but none takes an address of another for a host's.
+///
+/// Every interface it is given was added with `add_interface`: the stack
+/// checks them where they come in.
 pub(crate) struct Routes {
-    /// The interface's addresses, in the order they were added
-    addresses: Vec<Address>,
-    /// Single addresses that are own or reserved by a connected network
-    ips: HashMap<Ipv4Addr, IpEntry, Seed>,
-    /// Connected networks and explicit routes, by prefix
-    prefixes: HashMap<Prefix, PrefixEntry, Seed>,
-    /// How many entries in `prefixes` each prefix length has, so that a lookup
+    /// The addresses of each interface, by its index, oldest first
+    addresses: Vec<Vec<Address>>,
+    /// Single addresses that are an interface's own, or reserved by one of its
+    /// connected networks
+    ips: HashMap<(InterfaceId, Ipv4Addr), IpEntry, Seed>,
+    /// How many interfaces have each address
+    owners: HashMap<Ipv4Addr, usize, Seed>,
+    /// Connected networks and explicit routes, by prefix: an entry for each
+    /// interface that has the prefix, the oldest interface first
+    prefixes: HashMap<Prefix, Vec<PrefixEntry>, Seed>,
+    /// How many prefixes of each length `prefixes` holds, so that a lookup
     /// skips the lengths without any
     counts: [usize; 33],
+}
+
+/// The routing table as one interface sees it
+#[derive(Clone, Copy)]
+pub(crate) struct InterfaceRoutes<'a> {
+    routes: &'a Routes,
+    interface: InterfaceId,
 }
 
 /// A prefix, such as `10.77.0.0/24`: its length, 24, and the bits of its
 /// network, 10.77.0.0 as a number
 type Prefix = (u8, u32);
 
-/// What the table holds under one address
+/// What the table holds under one address of an interface
 #[derive(Clone, Copy, Default)]
 struct IpEntry {
     /// Whether it is one of the interface's addresses
@@ -42,13 +62,20 @@ struct IpEntry {
     reserved_by: u32,
 }
 
-/// What the routing table holds under one prefix
-#[derive(Default)]
+/// What the table holds under one prefix for one interface
 struct PrefixEntry {
+    interface: InterfaceId,
     /// A connected network of the interface's addresses: the one it sends from
     connected: Option<Ipv4Addr>,
     /// An explicit route added for this prefix
     explicit: Option<Explicit>,
+}
+
+impl PrefixEntry {
+    /// Returns `true` if the entry says nothing, and can go
+    fn is_empty(&self) -> bool {
+        self.connected.is_none() && self.explicit.is_none()
+    }
 }
 
 /// Where an explicit route sends packets
@@ -60,7 +87,7 @@ enum Explicit {
     Gateway(Ipv4Addr),
 }
 
-/// An address of the interface, and the length of its network's prefix
+/// An address of an interface, and the length of its network's prefix
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Address {
     ip: Ipv4Addr,
@@ -117,31 +144,252 @@ fn mask(prefix_len: u8) -> u32 {
     u32::MAX.checked_shl(host_bits).unwrap_or(0) // a shift by 32 would overflow
 }
 
+/// Finds the entry of an interface among those of a prefix, or where it goes
+fn search(entries: &[PrefixEntry], interface: InterfaceId) -> Result<usize, usize> {
+    entries.binary_search_by_key(&interface.0, |entry| entry.interface.0)
+}
+
+/// Changes the value of `key`, removing it once `is_empty` says so
+///
+/// Only a key that `map` does not have is inserted, in room reserved before:
+/// `HashMap::insert` can grow the map even for a key that it has.
+fn change_entry<K: Eq + Hash, V: Default>(
+    map: &mut HashMap<K, V, Seed>,
+    key: K,
+    change: impl FnOnce(&mut V),
+    is_empty: impl Fn(&V) -> bool,
+) {
+    if let Some(value) = map.get_mut(&key) {
+        change(value);
+        if is_empty(value) {
+            map.remove(&key);
+        }
+        return;
+    }
+    let mut value = V::default();
+    change(&mut value);
+    if !is_empty(&value) {
+        map.insert(key, value);
+    }
+}
+
 impl Routes {
     /// Creates an empty table
-    pub(crate) fn new(seed: Seed) -> Self {
+    pub(crate) const fn new(seed: Seed) -> Self {
         Self {
             addresses: Vec::new(),
             ips: HashMap::with_hasher(seed),
+            owners: HashMap::with_hasher(seed),
             prefixes: HashMap::with_hasher(seed),
             counts: [0; 33],
         }
     }
 
+    /// Makes room for the addresses of one more interface, the one with the
+    /// next index
+    pub(crate) fn add_interface(&mut self) -> Result<(), Error> {
+        self.addresses.try_reserve_exact(1).map_err(|_| Error::OutOfMemory)?;
+        self.addresses.push(Vec::new());
+        Ok(())
+    }
+
+    /// Returns the table as an interface sees it
+    pub(crate) const fn of(&self, interface: InterfaceId) -> InterfaceRoutes<'_> {
+        InterfaceRoutes {
+            routes: self,
+            interface,
+        }
+    }
+
+    /// Returns `true` if `ip` is an address of any interface
+    fn is_local(&self, ip: Ipv4Addr) -> bool {
+        self.owners.contains_key(&ip)
+    }
+
+    /// Adds an address to an interface, or changes its prefix if the interface
+    /// already has it
+    pub(crate) fn add_address(&mut self, interface: InterfaceId, ip: Ipv4Addr, prefix_len: u8) -> Result<(), Error> {
+        let new = Address::new(ip, prefix_len)?;
+        let addresses = &mut self.addresses[interface.0];
+        if addresses.contains(&new) {
+            return Ok(());
+        }
+        addresses.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
+        // the address itself, and the first and the last of its network
+        self.ips.try_reserve(3).map_err(|_| Error::OutOfMemory)?;
+        self.owners.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
+        if prefix_len < 32 {
+            self.reserve_prefix(interface, new.network())?; // the last, as it adds the prefix
+        }
+
+        self.remove_address(interface, ip); // it had another prefix
+        self.addresses[interface.0].push(new);
+        self.change_ip((interface, ip), |entry| entry.own = true);
+        change_entry(&mut self.owners, ip, |owners| *owners += 1, |owners| *owners == 0);
+        if prefix_len == 32 {
+            return Ok(()); // a network with only the address itself
+        }
+        let network = new.network();
+        let mut is_new_network = false;
+        self.change_prefix(interface, network, |entry| {
+            if entry.connected.is_none() {
+                entry.connected = Some(ip);
+                is_new_network = true;
+            }
+        });
+        if is_new_network {
+            self.change_ends(interface, network, |entry| entry.reserved_by += 1);
+        }
+        Ok(())
+    }
+
+    /// Removes an address from an interface, if it has it
+    pub(crate) fn remove_address(&mut self, interface: InterfaceId, ip: Ipv4Addr) {
+        let addresses = &mut self.addresses[interface.0];
+        let Some(index) = addresses.iter().position(|address| address.ip == ip) else {
+            return;
+        };
+        let address = addresses.remove(index);
+        let network = address.network();
+        // the one of the network that was added first, if any is left
+        let next_source = addresses
+            .iter()
+            .find(|other| other.network() == network)
+            .map(|other| other.ip);
+        self.change_ip((interface, ip), |entry| entry.own = false);
+        change_entry(&mut self.owners, ip, |owners| *owners -= 1, |owners| *owners == 0);
+        if address.prefix_len == 32 {
+            return;
+        }
+        self.change_prefix(interface, network, |entry| {
+            if entry.connected == Some(ip) {
+                entry.connected = next_source;
+            }
+        });
+        if next_source.is_none() {
+            self.change_ends(interface, network, |entry| entry.reserved_by -= 1);
+        }
+    }
+
+    /// Adds an explicit route to an interface, or replaces the one it has for
+    /// that prefix
+    pub(crate) fn add_route(
+        &mut self,
+        interface: InterfaceId,
+        network: Ipv4Addr,
+        prefix_len: u8,
+        gateway: Option<Ipv4Addr>,
+    ) -> Result<(), Error> {
+        let prefix = route_prefix(network, prefix_len)?;
+        let explicit = gateway.map_or(Explicit::OnLink, Explicit::Gateway);
+        self.reserve_prefix(interface, prefix)?;
+        self.change_prefix(interface, prefix, |entry| entry.explicit = Some(explicit));
+        Ok(())
+    }
+
+    /// Removes an explicit route from an interface, if it has it
+    pub(crate) fn remove_route(
+        &mut self,
+        interface: InterfaceId,
+        network: Ipv4Addr,
+        prefix_len: u8,
+    ) -> Result<(), Error> {
+        let prefix = route_prefix(network, prefix_len)?;
+        self.change_prefix(interface, prefix, |entry| entry.explicit = None);
+        Ok(())
+    }
+
+    /// Changes an entry in `ips`, removing it once it is neither own nor
+    /// reserved
+    fn change_ip(&mut self, key: (InterfaceId, Ipv4Addr), change: impl FnOnce(&mut IpEntry)) {
+        change_entry(&mut self.ips, key, change, |entry| !entry.own && entry.reserved_by == 0);
+    }
+
+    /// Changes the entries in `ips` of the first and the last address of a
+    /// network of an interface
+    fn change_ends(&mut self, interface: InterfaceId, network: Prefix, change: fn(&mut IpEntry)) {
+        for end in ends(network) {
+            self.change_ip((interface, end), change);
+        }
+    }
+
+    /// Makes room for an entry of an interface under a prefix
+    ///
+    /// A prefix without entries gets an empty list, which `change_prefix` fills
+    /// or removes.
+    fn reserve_prefix(&mut self, interface: InterfaceId, prefix: Prefix) -> Result<(), Error> {
+        if let Some(entries) = self.prefixes.get_mut(&prefix) {
+            if search(entries, interface).is_ok() {
+                return Ok(());
+            }
+            return entries.try_reserve(1).map_err(|_| Error::OutOfMemory);
+        }
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(1).map_err(|_| Error::OutOfMemory)?;
+        self.prefixes.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
+        self.prefixes.insert(prefix, entries);
+        Ok(())
+    }
+
+    /// Changes the entry of an interface under a prefix, removing it once it
+    /// is empty, and the prefix with its last entry
+    ///
+    /// Adding an entry takes the room of `reserve_prefix`.
+    fn change_prefix(&mut self, interface: InterfaceId, prefix: Prefix, change: impl FnOnce(&mut PrefixEntry)) {
+        let Some(entries) = self.prefixes.get_mut(&prefix) else {
+            return; // nothing to change, as adding reserves the prefix
+        };
+        let was_empty = entries.is_empty();
+        match search(entries, interface) {
+            Ok(index) => {
+                change(&mut entries[index]);
+                if entries[index].is_empty() {
+                    entries.remove(index);
+                }
+            }
+            Err(index) => {
+                let mut entry = PrefixEntry {
+                    interface,
+                    connected: None,
+                    explicit: None,
+                };
+                change(&mut entry);
+                if !entry.is_empty() {
+                    entries.insert(index, entry);
+                }
+            }
+        }
+        let is_empty = entries.is_empty();
+        if is_empty {
+            self.prefixes.remove(&prefix);
+        }
+        let (prefix_len, _) = prefix;
+        let count = &mut self.counts[usize::from(prefix_len)];
+        match (was_empty, is_empty) {
+            (true, false) => *count += 1,
+            (false, true) => *count -= 1,
+            _ => {}
+        }
+    }
+}
+
+impl InterfaceRoutes<'_> {
     /// Returns `true` if `ip` is one of the interface's addresses
-    pub(crate) fn is_own(&self, ip: Ipv4Addr) -> bool {
-        self.ips.get(&ip).is_some_and(|entry| entry.own)
+    pub(crate) fn is_own(self, ip: Ipv4Addr) -> bool {
+        let entry = self.routes.ips.get(&(self.interface, ip));
+        entry.is_some_and(|entry| entry.own)
     }
 
     /// Returns `true` if `ip` can be the address of another host: one that
-    /// packets come from and go to (RFC 1122, section 3.2.1.3)
-    pub(crate) fn can_be_another_host(&self, ip: Ipv4Addr) -> bool {
-        !is_special(ip) && !self.is_own(ip) && !self.is_reserved(ip)
+    /// packets come from and go to (RFC 1122, section 3.2.1.3), and that no
+    /// interface has
+    pub(crate) fn can_be_another_host(self, ip: Ipv4Addr) -> bool {
+        !is_special(ip) && !self.routes.is_local(ip) && !self.is_reserved(ip)
     }
 
     /// Returns the interface's address to use when talking to `ip`, if `ip` can
     /// be a neighbor
-    pub(crate) fn address_for(&self, ip: Ipv4Addr) -> Option<Ipv4Addr> {
+    pub(crate) fn address_for(self, ip: Ipv4Addr) -> Option<Ipv4Addr> {
         if !self.can_be_another_host(ip) {
             return None;
         }
@@ -153,14 +401,14 @@ impl Routes {
 
     /// Returns `true` if `ip` can be a neighbor: a host reached directly on the
     /// link
-    pub(crate) fn is_neighbor(&self, ip: Ipv4Addr) -> bool {
+    pub(crate) fn is_neighbor(self, ip: Ipv4Addr) -> bool {
         self.address_for(ip).is_some()
     }
 
     /// Returns the neighbor that a packet for `ip` goes to: `ip` itself if it
     /// is reached directly on the link, or else the gateway (RFC 1122, section
     /// 3.3.1.1)
-    pub(crate) fn next_hop(&self, ip: Ipv4Addr) -> Option<Ipv4Addr> {
+    pub(crate) fn next_hop(self, ip: Ipv4Addr) -> Option<Ipv4Addr> {
         if !self.can_be_another_host(ip) {
             return None;
         }
@@ -172,9 +420,10 @@ impl Routes {
     }
 
     /// Returns `true` if `ip` is the first or the last address of a connected
-    /// network (RFC 1122, section 3.2.1.3)
-    fn is_reserved(&self, ip: Ipv4Addr) -> bool {
-        self.ips.get(&ip).is_some_and(|entry| entry.reserved_by > 0)
+    /// network of the interface (RFC 1122, section 3.2.1.3)
+    fn is_reserved(self, ip: Ipv4Addr) -> bool {
+        let entry = self.routes.ips.get(&(self.interface, ip));
+        entry.is_some_and(|entry| entry.reserved_by > 0)
     }
 
     /// Returns how the interface reaches `ip`, using the longest matching
@@ -182,150 +431,33 @@ impl Routes {
     ///
     /// A connected network takes precedence over an explicit route with the
     /// same prefix.
-    fn find(&self, ip: Ipv4Addr) -> Option<Route> {
+    fn find(self, ip: Ipv4Addr) -> Option<Route> {
+        let routes = self.routes;
         for prefix_len in (0..=32u8).rev() {
-            if self.counts[usize::from(prefix_len)] == 0 {
+            if routes.counts[usize::from(prefix_len)] == 0 {
                 continue;
             }
             let prefix = (prefix_len, ip.to_bits() & mask(prefix_len));
-            if let Some(entry) = self.prefixes.get(&prefix) {
-                if let Some(source) = entry.connected {
-                    return Some(Route::OnLink { source });
-                }
-                if let Some(explicit) = entry.explicit {
-                    return match explicit {
-                        Explicit::OnLink => {
-                            let source = self.addresses.first()?.ip;
-                            Some(Route::OnLink { source })
-                        }
-                        Explicit::Gateway(gateway) => Some(Route::Gateway(gateway)),
-                    };
-                }
+            let Some(entries) = routes.prefixes.get(&prefix) else {
+                continue;
+            };
+            let Ok(index) = search(entries, self.interface) else {
+                continue;
+            };
+            let entry = &entries[index];
+            if let Some(source) = entry.connected {
+                return Some(Route::OnLink { source });
+            }
+            if let Some(explicit) = entry.explicit {
+                return match explicit {
+                    Explicit::OnLink => {
+                        let source = routes.addresses[self.interface.0].first()?.ip;
+                        Some(Route::OnLink { source })
+                    }
+                    Explicit::Gateway(gateway) => Some(Route::Gateway(gateway)),
+                };
             }
         }
         None
-    }
-
-    /// Adds an address, or changes its prefix if the table already has it
-    pub(crate) fn add_address(&mut self, ip: Ipv4Addr, prefix_len: u8) -> Result<(), Error> {
-        let new = Address::new(ip, prefix_len)?;
-        if self.addresses.contains(&new) {
-            return Ok(());
-        }
-        self.addresses.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
-        // the address itself, and the first and the last of its network
-        self.ips.try_reserve(3).map_err(|_| Error::OutOfMemory)?;
-        self.prefixes.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
-
-        self.remove_address(ip); // it had another prefix
-        self.addresses.push(new);
-        self.change_ip(ip, |entry| entry.own = true);
-        if prefix_len == 32 {
-            return Ok(()); // a network with only the address itself
-        }
-        let network = new.network();
-        let mut is_new_network = false;
-        self.change_prefix(network, |entry| {
-            if entry.connected.is_none() {
-                entry.connected = Some(ip);
-                is_new_network = true;
-            }
-        });
-        if is_new_network {
-            self.change_ends(network, |entry| entry.reserved_by += 1);
-        }
-        Ok(())
-    }
-
-    /// Removes an address, if the table has it
-    pub(crate) fn remove_address(&mut self, ip: Ipv4Addr) {
-        let Some(index) = self.addresses.iter().position(|address| address.ip == ip) else {
-            return;
-        };
-        let address = self.addresses.remove(index);
-        self.change_ip(ip, |entry| entry.own = false);
-        if address.prefix_len == 32 {
-            return;
-        }
-        let network = address.network();
-        // the one of the network that was added first, if any is left
-        let next_source = self
-            .addresses
-            .iter()
-            .find(|other| other.network() == network)
-            .map(|other| other.ip);
-        self.change_prefix(network, |entry| {
-            if entry.connected == Some(ip) {
-                entry.connected = next_source;
-            }
-        });
-        if next_source.is_none() {
-            self.change_ends(network, |entry| entry.reserved_by -= 1);
-        }
-    }
-
-    /// Adds an explicit route, or replaces the existing one for that prefix
-    pub(crate) fn add_route(
-        &mut self,
-        network: Ipv4Addr,
-        prefix_len: u8,
-        gateway: Option<Ipv4Addr>,
-    ) -> Result<(), Error> {
-        let prefix = route_prefix(network, prefix_len)?;
-        let explicit = gateway.map_or(Explicit::OnLink, Explicit::Gateway);
-        if let Some(entry) = self.prefixes.get_mut(&prefix) {
-            entry.explicit = Some(explicit);
-            return Ok(());
-        }
-        self.prefixes.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
-        self.change_prefix(prefix, |entry| entry.explicit = Some(explicit));
-        Ok(())
-    }
-
-    /// Removes an explicit route, if the table has it
-    pub(crate) fn remove_route(&mut self, network: Ipv4Addr, prefix_len: u8) -> Result<(), Error> {
-        let prefix = route_prefix(network, prefix_len)?;
-        self.change_prefix(prefix, |entry| entry.explicit = None);
-        Ok(())
-    }
-
-    /// Changes an entry in `ips`, removing it once it is neither own nor
-    /// reserved
-    fn change_ip(&mut self, ip: Ipv4Addr, change: impl FnOnce(&mut IpEntry)) {
-        let mut entry = self.ips.get(&ip).copied().unwrap_or_default();
-        change(&mut entry);
-        if entry.own || entry.reserved_by > 0 {
-            self.ips.insert(ip, entry);
-        } else {
-            self.ips.remove(&ip);
-        }
-    }
-
-    /// Changes the entries in `ips` of the first and the last address of a
-    /// network
-    fn change_ends(&mut self, network: Prefix, change: fn(&mut IpEntry)) {
-        for end in ends(network) {
-            self.change_ip(end, change);
-        }
-    }
-
-    /// Changes an entry in `prefixes`, updating `counts` when an entry is
-    /// added or removed
-    fn change_prefix(&mut self, prefix: Prefix, change: impl FnOnce(&mut PrefixEntry)) {
-        let (prefix_len, _) = prefix;
-        if let Some(entry) = self.prefixes.get_mut(&prefix) {
-            change(entry);
-            if entry.connected.is_none() && entry.explicit.is_none() {
-                self.prefixes.remove(&prefix);
-                self.counts[usize::from(prefix_len)] -= 1;
-            }
-            return;
-        }
-        let mut entry = PrefixEntry::default();
-        change(&mut entry);
-        if entry.connected.is_some() || entry.explicit.is_some() {
-            self.prefixes.insert(prefix, entry);
-            self.counts[usize::from(prefix_len)] += 1;
-        }
     }
 }

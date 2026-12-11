@@ -32,7 +32,8 @@ pub struct Drops {
     pub no_route: u64,
     /// Not answered, because the MAC address to reply to was not known
     pub unknown_neighbor: u64,
-    /// Not answered, because the reply is longer than the MTU
+    /// Not answered, because the reply is longer than the MTU, or than IPv4
+    /// allows
     pub reply_too_long: u64,
     /// Not answered, because the reply had no slot to wait in
     pub no_reply_slot: u64,

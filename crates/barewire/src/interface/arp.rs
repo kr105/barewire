@@ -9,6 +9,7 @@ use barewire_packet::{self as packet, MacAddress};
 
 use super::{Interface, write_header};
 use crate::counters::{BufferTooShort, DropReason};
+use crate::routes::InterfaceRoutes;
 
 impl Interface {
     /// Learns the MAC address of who sent an ARP packet, and answers it if it
@@ -16,7 +17,12 @@ impl Interface {
     ///
     /// A reply from a neighbor that is not in the table was not asked for, and
     /// is dropped.
-    pub(super) fn handle_arp(&mut self, now: Duration, frame: &Frame<&[u8]>) -> Result<(), DropReason> {
+    pub(super) fn handle_arp(
+        &mut self,
+        now: Duration,
+        routes: InterfaceRoutes<'_>,
+        frame: &Frame<&[u8]>,
+    ) -> Result<(), DropReason> {
         if frame.destination() != self.config.mac && !frame.destination().is_broadcast() {
             return Err(DropReason::NotForUs);
         }
@@ -30,10 +36,10 @@ impl Interface {
             return Err(DropReason::BadSource);
         }
 
-        let is_neighbor = self.routes.is_neighbor(sender_ip);
+        let is_neighbor = routes.is_neighbor(sender_ip);
         let is_known = is_neighbor && self.neighbors.confirm(now, sender_ip, sender_mac);
         let target_ip = packet.target_ip();
-        if !self.routes.is_own(target_ip) {
+        if !routes.is_own(target_ip) {
             return if is_known { Ok(()) } else { Err(DropReason::NotForUs) };
         }
         if operation == Operation::REPLY {
@@ -62,11 +68,12 @@ impl Interface {
     pub(super) fn send_arp_request(
         &mut self,
         now: Duration,
+        routes: InterfaceRoutes<'_>,
         buffer: &mut [u8],
     ) -> Option<Result<usize, BufferTooShort>> {
         loop {
             let (ip, mac) = self.neighbors.next_ask(now)?;
-            let Some(address) = self.routes.address_for(ip) else {
+            let Some(address) = routes.address_for(ip) else {
                 self.neighbors.forget(ip);
                 continue;
             };

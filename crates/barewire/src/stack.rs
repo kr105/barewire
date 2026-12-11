@@ -6,7 +6,10 @@ use core::time::Duration;
 
 use crate::counters::{Counters, DropReason};
 use crate::interface::{Interface, InterfaceConfig};
+use crate::routes::Routes;
 use crate::{Error, Seed};
+
+mod ipv4;
 
 /// A network stack, with any number of interfaces
 ///
@@ -22,13 +25,14 @@ use crate::{Error, Seed};
 pub struct Stack {
     seed: Seed,
     interfaces: Vec<Interface>,
+    routes: Routes,
 }
 
 /// An interface of a [`Stack`], as [`Stack::add_interface`] returns it
 ///
 /// It means nothing to another stack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct InterfaceId(usize);
+pub struct InterfaceId(pub(crate) usize);
 
 /// What the stack did with a frame it received
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,9 +49,11 @@ impl Stack {
     /// The seed has to be random and secret
     #[must_use]
     pub const fn new(seed: [u8; 16]) -> Self {
+        let seed = Seed(seed);
         Self {
-            seed: Seed(seed),
+            seed,
             interfaces: Vec::new(),
+            routes: Routes::new(seed),
         }
     }
 
@@ -61,6 +67,7 @@ impl Stack {
     pub fn add_interface(&mut self, config: InterfaceConfig) -> Result<InterfaceId, Error> {
         let interface = Interface::new(config, self.seed)?;
         self.interfaces.try_reserve_exact(1).map_err(|_| Error::OutOfMemory)?;
+        self.routes.add_interface()?;
         let id = InterfaceId(self.interfaces.len());
         self.interfaces.push(interface);
         Ok(id)
@@ -78,7 +85,8 @@ impl Stack {
     /// [`Error::UnknownInterface`] if the stack has no such interface. Nothing
     /// changes.
     pub fn configure_interface(&mut self, id: InterfaceId, config: InterfaceConfig) -> Result<(), Error> {
-        self.interface_mut(id)?.configure(config)
+        let interface = self.interfaces.get_mut(id.0).ok_or(Error::UnknownInterface)?;
+        interface.configure(config)
     }
 
     /// Adds an address to an interface
@@ -90,7 +98,8 @@ impl Stack {
     /// An interface only answers for its own addresses: what arrives for an
     /// address of another is dropped, as in the Strong ES Model (RFC 1122,
     /// section 3.3.4.2). To answer on several interfaces, add the address to
-    /// each.
+    /// each. No interface takes it for another host's address either: what
+    /// arrives from it is dropped.
     ///
     /// # Errors
     ///
@@ -100,7 +109,13 @@ impl Stack {
     /// [`Error::UnknownInterface`] if the stack has no such interface. Nothing
     /// changes.
     pub fn add_address(&mut self, id: InterfaceId, ip: Ipv4Addr, prefix_len: u8) -> Result<(), Error> {
-        self.interface_mut(id)?.add_address(ip, prefix_len)
+        let interface = self.interfaces.get_mut(id.0).ok_or(Error::UnknownInterface)?;
+        self.routes.add_address(id, ip, prefix_len)?;
+        interface.forget_unreachable_neighbors(self.routes.of(id));
+        for interface in &mut self.interfaces {
+            interface.forget_neighbor(ip); // it is the stack's now
+        }
+        Ok(())
     }
 
     /// Removes an address from an interface, if it has it
@@ -109,7 +124,9 @@ impl Stack {
     ///
     /// Returns [`Error::UnknownInterface`] if the stack has no such interface.
     pub fn remove_address(&mut self, id: InterfaceId, ip: Ipv4Addr) -> Result<(), Error> {
-        self.interface_mut(id)?.remove_address(ip);
+        let interface = self.interfaces.get_mut(id.0).ok_or(Error::UnknownInterface)?;
+        self.routes.remove_address(id, ip);
+        interface.forget_unreachable_neighbors(self.routes.of(id));
         Ok(())
     }
 
@@ -133,7 +150,10 @@ impl Stack {
         prefix_len: u8,
         gateway: Option<Ipv4Addr>,
     ) -> Result<(), Error> {
-        self.interface_mut(id)?.add_route(network, prefix_len, gateway)
+        let interface = self.interfaces.get_mut(id.0).ok_or(Error::UnknownInterface)?;
+        self.routes.add_route(id, network, prefix_len, gateway)?;
+        interface.forget_unreachable_neighbors(self.routes.of(id));
+        Ok(())
     }
 
     /// Removes a route from an interface, if it has it
@@ -146,7 +166,10 @@ impl Stack {
     /// `network` has bits past it, and [`Error::UnknownInterface`] if the stack
     /// has no such interface.
     pub fn remove_route(&mut self, id: InterfaceId, network: Ipv4Addr, prefix_len: u8) -> Result<(), Error> {
-        self.interface_mut(id)?.remove_route(network, prefix_len)
+        let interface = self.interfaces.get_mut(id.0).ok_or(Error::UnknownInterface)?;
+        self.routes.remove_route(id, network, prefix_len)?;
+        interface.forget_unreachable_neighbors(self.routes.of(id));
+        Ok(())
     }
 
     /// Handles a frame that arrived now through an interface
@@ -160,7 +183,13 @@ impl Stack {
     ///
     /// Returns [`Error::UnknownInterface`] if the stack has no such interface.
     pub fn receive(&mut self, now: Duration, id: InterfaceId, frame: &[u8]) -> Result<Received, Error> {
-        Ok(self.interface_mut(id)?.receive(now, frame))
+        let interface = self.interfaces.get_mut(id.0).ok_or(Error::UnknownInterface)?;
+        let handled = match interface.receive(now, self.routes.of(id), frame) {
+            Ok(Some(packet)) => self.receive_ipv4(now, id, packet),
+            Ok(None) => Ok(()),
+            Err(reason) => Err(reason),
+        };
+        Ok(self.interfaces[id.0].count_received(handled))
     }
 
     /// Writes the next frame to send now through an interface at the start of
@@ -174,7 +203,8 @@ impl Stack {
     ///
     /// Returns [`Error::UnknownInterface`] if the stack has no such interface.
     pub fn transmit(&mut self, now: Duration, id: InterfaceId, buffer: &mut [u8]) -> Result<Option<usize>, Error> {
-        Ok(self.interface_mut(id)?.transmit(now, buffer))
+        let interface = self.interfaces.get_mut(id.0).ok_or(Error::UnknownInterface)?;
+        Ok(interface.transmit(now, self.routes.of(id), buffer))
     }
 
     /// Returns when to call [`transmit`](Self::transmit) next, on every
@@ -196,11 +226,6 @@ impl Stack {
     pub fn counters(&self, id: InterfaceId) -> Result<&Counters, Error> {
         let interface = self.interfaces.get(id.0).ok_or(Error::UnknownInterface)?;
         Ok(interface.counters())
-    }
-
-    /// Finds an interface
-    fn interface_mut(&mut self, id: InterfaceId) -> Result<&mut Interface, Error> {
-        self.interfaces.get_mut(id.0).ok_or(Error::UnknownInterface)
     }
 }
 
@@ -623,6 +648,22 @@ mod tests {
         let reply = transmit(&mut stack, b).unwrap();
         assert_eq!(reply[6..12], b_mac.0); // Ethernet source
         assert_eq!(reply[22..28], b_mac.0); // ARP sender
+
+        // removing it from one leaves it on the other
+        stack.remove_address(b, IP).unwrap();
+        receive(&mut stack, a, &ECHO_REQUEST);
+        assert_eq!(transmit(&mut stack, a).unwrap(), ECHO_REPLY);
+        let received = receive(&mut stack, a, &ping_from(IP));
+        assert_eq!(received, Received::Dropped(DropReason::BadSource));
+
+        // an address of one is not another host for the other, while it has it
+        let b_ip = Ipv4Addr::new(10, 77, 0, 3);
+        stack.add_address(b, b_ip, 24).unwrap();
+        let received = receive(&mut stack, a, &ping_from(b_ip));
+        assert_eq!(received, Received::Dropped(DropReason::BadSource));
+        stack.remove_address(b, b_ip).unwrap();
+        let received = receive(&mut stack, a, &ping_from(b_ip));
+        assert_eq!(received, Received::Dropped(DropReason::UnknownNeighbor));
     }
 
     #[test]
@@ -995,6 +1036,17 @@ mod tests {
         receive(&mut stack, interface, &ping);
         let ask = transmit(&mut stack, interface).unwrap();
         assert_eq!(ask[38..42], gateway.octets());
+
+        // and an address that another interface takes is no longer a neighbor
+        let other = stack.add_interface(CONFIG).unwrap();
+        stack.add_address(other, gateway, 24).unwrap();
+        let neighbor = Ipv4Addr::new(10, 88, 0, 3);
+        let mut packet = ipv4::Packet::new(&mut ping[ethernet::HEADER_LEN..]).unwrap();
+        packet.set_source(neighbor);
+        packet.fill_checksum();
+        receive(&mut stack, interface, &ping);
+        let ask = transmit(&mut stack, interface).unwrap();
+        assert_eq!(ask[38..42], neighbor.octets());
     }
 
     #[test]

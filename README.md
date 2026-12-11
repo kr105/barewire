@@ -9,15 +9,18 @@ Without a heap, use [smoltcp](https://github.com/smoltcp-rs/smoltcp).
 
 **Work in progress.** The goal is a complete network stack.
 
-## Why not just let an agent write one?
+## Why not generate one?
 
-An agent can write a network stack in minutes. Getting it right takes much longer.
+With today's agents you can get a custom network stack running in hours.
+That is enough for a prototype, but a stack that faces a real network has
+to survive RFC corner cases, bad peers, floods and memory limits. Reaching
+a design that handles all of that takes many iterations.
 
-barewire is designed by someone with years of experience running real networks, 
-operating network devices and writing high-performance network code. An AI can 
-make many of that same design decisions, but not on the first try: it takes many 
-iterations to reach a stable design, and many more to polish the small bugs.
-The difference is in the details.
+barewire puts that design and those iterations into one library, built
+with LLM assistance and guided by years of running networks and writing
+high-performance network code. Whether a human or an agent is building the
+system above it, there is no reason to re-learn the same networking
+lessons on every project.
 
 ## Crates
 
