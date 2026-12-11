@@ -69,7 +69,8 @@ impl Interface {
         let replies = config.reserve_replies()?;
         self.counters.drops.reconfigured += self.replies.waiting() as u64;
         self.replies = replies;
-        self.neighbors.configure(config.max_neighbors, config.confirm_neighbors_after);
+        self.neighbors
+            .configure(config.max_neighbors, config.confirm_neighbors_after);
         self.config = config;
         Ok(())
     }
@@ -195,7 +196,10 @@ impl Interface {
         payload_len: usize,
     ) -> Result<&mut [u8], DropReason> {
         self.check_reply(payload_len)?;
-        let frame = self.replies.add(ethernet::HEADER_LEN + payload_len).ok_or(DropReason::NoReplySlot)?;
+        let frame = self
+            .replies
+            .add(ethernet::HEADER_LEN + payload_len)
+            .ok_or(DropReason::NoReplySlot)?;
         write_header(frame, destination, self.config.mac, ethertype)?;
         Ok(&mut frame[ethernet::HEADER_LEN..])
     }

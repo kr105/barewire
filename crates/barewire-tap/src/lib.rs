@@ -72,7 +72,9 @@ impl TapDevice {
     /// [`io::ErrorKind::InvalidData`] if what is there is not a number.
     pub fn mtu(&self) -> io::Result<usize> {
         let mtu = fs::read_to_string(format!("/sys/class/net/{}/mtu", self.name))?;
-        mtu.trim_end().parse().map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
+        mtu.trim_end()
+            .parse()
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))
     }
 }
 
@@ -100,7 +102,10 @@ impl Device for TapDevice {
 /// that would end it early
 fn interface_name(name: &str) -> io::Result<[c_char; IFNAMSIZ]> {
     if name.is_empty() || name.len() >= IFNAMSIZ || name.contains('\0') {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "an interface name has 1 to 15 bytes and no NUL"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "an interface name has 1 to 15 bytes and no NUL",
+        ));
     }
     let mut field = [0; IFNAMSIZ];
     for (dst, &byte) in field.iter_mut().zip(name.as_bytes()) {
@@ -115,9 +120,7 @@ fn interface_name(name: &str) -> io::Result<[c_char; IFNAMSIZ]> {
 fn attach(file: &File, name: [c_char; IFNAMSIZ]) -> io::Result<()> {
     let mut request = libc::ifreq {
         ifr_name: name,
-        ifr_ifru: libc::__c_anonymous_ifr_ifru {
-            ifru_flags: TAP_FLAGS,
-        },
+        ifr_ifru: libc::__c_anonymous_ifr_ifru { ifru_flags: TAP_FLAGS },
     };
     // SAFETY: the descriptor stays open for the whole call, since `file` is
     // borrowed, and TUNSETIFF reads and writes back one `ifreq`, which
@@ -217,7 +220,10 @@ mod tests {
 
     #[test]
     fn name_with_nul_is_refused() {
-        assert_eq!(interface_name("tap\0x").unwrap_err().kind(), io::ErrorKind::InvalidInput);
+        assert_eq!(
+            interface_name("tap\0x").unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
     }
 
     #[test]

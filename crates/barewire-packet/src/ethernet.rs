@@ -80,9 +80,7 @@ impl<T: AsRef<[u8]>> Frame<T> {
         if buffer.as_ref().len() < HEADER_LEN {
             return Err(Error::Truncated);
         }
-        Ok(Self {
-            buffer,
-        })
+        Ok(Self { buffer })
     }
 
     /// Consumes the view and returns the underlying buffer
@@ -151,7 +149,14 @@ impl<T: AsRef<[u8]> + AsMut<[u8]>> Frame<T> {
 
 impl<T: AsRef<[u8]>> fmt::Display for Frame<T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{} -> {}, {}, {} bytes", self.source(), self.destination(), self.ethertype(), self.payload().len())
+        write!(
+            f,
+            "{} -> {}, {}, {} bytes",
+            self.source(),
+            self.destination(),
+            self.ethertype(),
+            self.payload().len()
+        )
     }
 }
 

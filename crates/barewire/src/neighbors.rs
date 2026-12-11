@@ -189,11 +189,7 @@ impl Neighbors {
     fn old_neighbor(&self, now: Duration) -> Option<Ipv4Addr> {
         let ip = self.confirmed.first?;
         let (_, at) = self.table.get(&ip)?.known?;
-        if self.is_old(at, now) {
-            Some(ip)
-        } else {
-            None
-        }
+        if self.is_old(at, now) { Some(ip) } else { None }
     }
 
     /// Returns `true` if a confirmation at `at` has to be confirmed again
@@ -306,11 +302,7 @@ impl List {
     fn remove(&mut self, table: &mut Table, ip: Ipv4Addr) {
         let neighbor = table.get_mut(&ip);
         let links = neighbor.and_then(|neighbor| (self.links)(neighbor).take());
-        if let Some(Links {
-            previous,
-            next,
-        }) = links
-        {
+        if let Some(Links { previous, next }) = links {
             self.join(table, previous, next);
         }
     }

@@ -29,10 +29,7 @@ impl Replies {
             slot.try_reserve_exact(slot_len)?;
             free.push(slot);
         }
-        Ok(Self {
-            free,
-            waiting,
-        })
+        Ok(Self { free, waiting })
     }
 
     /// Adds a reply of `len` bytes, all zero, and returns it to be written

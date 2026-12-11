@@ -49,9 +49,7 @@ const CONFIRM_NEIGHBORS_AFTER: Duration = Duration::from_secs(30);
 #[derive(Debug, PartialEq)]
 enum Command {
     /// Run the host on a TAP device
-    Run {
-        interface: String,
-    },
+    Run { interface: String },
     /// Print the usage
     Help,
 }
@@ -108,9 +106,7 @@ fn main() -> ExitCode {
 #[cfg(target_os = "linux")]
 fn main() -> ExitCode {
     let interface = match parse_args(env::args().skip(1)) {
-        Ok(Command::Run {
-            interface,
-        }) => interface,
+        Ok(Command::Run { interface }) => interface,
         Ok(Command::Help) => {
             println!("{USAGE}");
             return ExitCode::SUCCESS;
@@ -160,7 +156,9 @@ fn main() -> ExitCode {
 
     let start = Instant::now();
 
-    let Err(err) = host::run(&mut device, mtu, &mut stack, id, &mut io::stdout().lock(), || start.elapsed());
+    let Err(err) = host::run(&mut device, mtu, &mut stack, id, &mut io::stdout().lock(), || {
+        start.elapsed()
+    });
     if err.kind() == io::ErrorKind::BrokenPipe {
         return ExitCode::SUCCESS;
     }

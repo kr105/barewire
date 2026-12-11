@@ -60,9 +60,7 @@ impl<T: AsRef<[u8]>> Message<T> {
         if buffer.as_ref().len() < HEADER_LEN {
             return Err(Error::Truncated);
         }
-        Ok(Self {
-            buffer,
-        })
+        Ok(Self { buffer })
     }
 
     /// Consumes the view and returns the underlying buffer
@@ -236,7 +234,12 @@ impl<T: AsRef<[u8]>> fmt::Display for Message<T> {
         let message_type = self.message_type();
         match message_type {
             MessageType::ECHO_REQUEST | MessageType::ECHO_REPLY => {
-                write!(f, "{message_type}, id {}, seq {}", self.echo_identifier(), self.echo_sequence())
+                write!(
+                    f,
+                    "{message_type}, id {}, seq {}",
+                    self.echo_identifier(),
+                    self.echo_sequence()
+                )
             }
             MessageType::DESTINATION_UNREACHABLE | MessageType::TIME_EXCEEDED | MessageType::PARAMETER_PROBLEM => {
                 write!(f, "{message_type}, code {}", self.code())?;

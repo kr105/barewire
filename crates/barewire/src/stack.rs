@@ -523,16 +523,15 @@ mod tests {
         for total_len in 24..41 {
             let mut bytes = ECHO_REQUEST;
             bytes[17] = total_len;
-            ipv4::Packet::new(&mut bytes[ethernet::HEADER_LEN..]).unwrap().fill_checksum();
+            ipv4::Packet::new(&mut bytes[ethernet::HEADER_LEN..])
+                .unwrap()
+                .fill_checksum();
             assert_eq!(reply_to(&bytes), None, "total length {total_len}");
         }
 
         // the largest reply that fits the MTU, and one byte more
         for (mtu, data_len) in [(1300, 1272), (9000, 8972)] {
-            let (mut stack, interface) = stack_with_peer(InterfaceConfig {
-                mtu,
-                ..CONFIG
-            });
+            let (mut stack, interface) = stack_with_peer(InterfaceConfig { mtu, ..CONFIG });
             receive(&mut stack, interface, &ping(1, data_len + 1));
             assert_eq!(transmit(&mut stack, interface), None);
             receive(&mut stack, interface, &ping(1, data_len));
@@ -603,12 +602,7 @@ mod tests {
     fn interfaces_answer_only_for_their_own_addresses() {
         let (mut stack, a) = new_stack(CONFIG);
         let b_mac = MacAddress([0x02, 0, 0, 0, 0, 0x0b]);
-        let b = stack
-            .add_interface(InterfaceConfig {
-                mac: b_mac,
-                ..CONFIG
-            })
-            .unwrap();
+        let b = stack.add_interface(InterfaceConfig { mac: b_mac, ..CONFIG }).unwrap();
 
         // the address is of `a`, and the peer asks on `b`
         let mut ping = ECHO_REQUEST;
@@ -1027,7 +1021,11 @@ mod tests {
         }
 
         for prefix_len in [0, 33] {
-            assert_eq!(stack.add_address(interface, IP, prefix_len), Err(Error::InvalidPrefix), "/{prefix_len}");
+            assert_eq!(
+                stack.add_address(interface, IP, prefix_len),
+                Err(Error::InvalidPrefix),
+                "/{prefix_len}"
+            );
         }
         for (ip, prefix_len) in [
             (Ipv4Addr::UNSPECIFIED, 24),
@@ -1038,7 +1036,11 @@ mod tests {
             (Ipv4Addr::new(10, 77, 0, 0), 24),
             (Ipv4Addr::new(10, 77, 0, 255), 24),
         ] {
-            assert_eq!(stack.add_address(interface, ip, prefix_len), Err(Error::InvalidAddress), "{ip}/{prefix_len}");
+            assert_eq!(
+                stack.add_address(interface, ip, prefix_len),
+                Err(Error::InvalidAddress),
+                "{ip}/{prefix_len}"
+            );
         }
         for (network, prefix_len) in [
             (Ipv4Addr::new(0, 0, 0, 0), 33),
@@ -1205,7 +1207,11 @@ mod tests {
         assert_eq!(ask[38..42], gateway.octets()); // ARP target
 
         // and answers through it, once it knows it
-        receive(&mut stack, interface, &arp(Operation::REPLY, gateway_mac, gateway, host));
+        receive(
+            &mut stack,
+            interface,
+            &arp(Operation::REPLY, gateway_mac, gateway, host),
+        );
         assert_eq!(receive(&mut stack, interface, &ping), Received::Handled);
         assert_eq!(transmit(&mut stack, interface).unwrap()[..6], gateway_mac.0);
     }
@@ -1285,9 +1291,15 @@ mod tests {
         let unknown = other.add_interface(CONFIG).unwrap();
         let (mut stack, _) = new_stack(CONFIG);
         assert_eq!(stack.add_address(unknown, IP, 24), Err(Error::UnknownInterface));
-        assert_eq!(stack.add_route(unknown, Ipv4Addr::new(0, 0, 0, 0), 0, Some(PEER_IP)), Err(Error::UnknownInterface));
+        assert_eq!(
+            stack.add_route(unknown, Ipv4Addr::new(0, 0, 0, 0), 0, Some(PEER_IP)),
+            Err(Error::UnknownInterface)
+        );
         let received = stack.receive(Duration::ZERO, unknown, &ARP_REQUEST);
         assert_eq!(received, Err(Error::UnknownInterface));
-        assert_eq!(stack.transmit(Duration::ZERO, unknown, &mut []), Err(Error::UnknownInterface));
+        assert_eq!(
+            stack.transmit(Duration::ZERO, unknown, &mut []),
+            Err(Error::UnknownInterface)
+        );
     }
 }

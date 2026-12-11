@@ -34,11 +34,7 @@ impl Interface {
         let is_known = is_neighbor && self.neighbors.confirm(now, sender_ip, sender_mac);
         let target_ip = packet.target_ip();
         if !self.routes.is_own(target_ip) {
-            return if is_known {
-                Ok(())
-            } else {
-                Err(DropReason::NotForUs)
-            };
+            return if is_known { Ok(()) } else { Err(DropReason::NotForUs) };
         }
         if operation == Operation::REPLY {
             return if !is_neighbor {

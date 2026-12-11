@@ -71,9 +71,7 @@ impl<T: AsRef<[u8]>> Packet<T> {
     /// if the version is not 4, the header is shorter than
     /// [`MIN_HEADER_LEN`], or the total length is shorter than the header.
     pub fn new(buffer: T) -> Result<Self, Error> {
-        let packet = Self {
-            buffer,
-        };
+        let packet = Self { buffer };
         packet.check_header()?;
         if packet.total_len() > packet.buffer.as_ref().len() {
             return Err(Error::Truncated);
@@ -95,9 +93,7 @@ impl<T: AsRef<[u8]>> Packet<T> {
     /// Returns [`Error::Truncated`] if the buffer is shorter than the header,
     /// and [`Error::Malformed`] in the same cases as [`new`](Self::new).
     pub fn new_truncated(buffer: T) -> Result<Self, Error> {
-        let packet = Self {
-            buffer,
-        };
+        let packet = Self { buffer };
         packet.check_header()?;
         Ok(packet)
     }
@@ -273,9 +269,7 @@ impl<T: AsRef<[u8]> + AsMut<[u8]>> Packet<T> {
         header.fill(0);
         header[field::VER_IHL] = 0x45; // version 4, a header of 5 × 4 bytes
         header[field::TOTAL_LEN].copy_from_slice(&total_len.to_be_bytes());
-        Ok(Self {
-            buffer,
-        })
+        Ok(Self { buffer })
     }
 
     /// Copies the bytes of one field into the buffer
