@@ -15,7 +15,7 @@ The same code has to serve all of these, and the list is not closed:
 |---|---|---|
 | A pcap reader, or any tool that only looks at packets | the packet formats | everything else |
 | A traffic simulator | the formats, and one stack per simulated host | virtual time, and the links between hosts |
-| A process on a TAP interface | the stack and the Linux glue | its application |
+| A process on a TAP or TUN interface, such as a VPN client | the stack and the Linux glue | its application |
 | A process on `AF_XDP` | the stack, one per queue, and the Linux glue | its application |
 | A bare-metal operating system | the stack, one or one per core | drivers, a clock, scheduling, system calls |
 
@@ -36,9 +36,9 @@ connection. Every boundary between them would become a promise to keep.
 Closed, the inside can be rewritten without breaking anyone.
 
 Around the stack goes the **platform glue**: the device, the clock and the
-loop. barewire ships the glue for Linux, for TAP and `AF_XDP`; an operating
-system writes its own. Glue is the only place for `std`, system calls and
-`unsafe`.
+loop. barewire ships the glue for Linux, for TAP, TUN and `AF_XDP`; an
+operating system writes its own. Glue is the only place for `std`, system
+calls and `unsafe`.
 
 ## Crates
 
@@ -46,9 +46,9 @@ system writes its own. Glue is the only place for `std`, system calls and
 |---|---|---|
 | `barewire-packet` | the packet formats | `core` |
 | `barewire` | the stack | `core` and `alloc` |
-| `barewire-dhcp` | a DHCP client | `core` and `alloc` |
+| `barewire-dhcp` | a DHCP client | the stack |
 | `barewire-linux` | what the Linux glue shares | `std` |
-| `barewire-tap` | the glue for TAP | `std` |
+| `barewire-tap` | the glue for TAP and TUN | `std` |
 | `barewire-xdp` | the glue for `AF_XDP` | `std` |
 
 A crate depends only on crates above it in the table. The stack re-exports
@@ -69,12 +69,16 @@ owns the loop and hands it everything.
 | a secret random seed, when it is created | which sockets changed |
 | socket operations | counters |
 | configuration | for each received frame, whether it belongs here, to another instance or to all |
+| | the link-layer multicast addresses each interface has to receive |
+| | the addresses that another host also uses |
 
 Configuration is an input like the others. Which interfaces, addresses and
 routes exist is decided outside, and can change while the stack runs: the
-stack looks a route up, it does not choose it. Only
-[how the card spreads flows](#one-instance-one-thread) is fixed for the
-life of an instance.
+stack looks a route up, it does not choose it. A route can name several
+gateways in order, and the stack uses the first that answers, as only the
+stack knows which neighbors answer. Only
+[how a card spreads flows](#one-instance-one-thread) is fixed, for as long
+as its interface exists.
 
 What follows:
 
@@ -84,11 +88,19 @@ What follows:
 - **Nothing is global or static**, so a process can hold any number of
   instances.
 - **Any source of frames fits**, because the stack knows none of them.
-- **What the stack does not handle stays possible.** The integrator sees
-  every frame before the stack and can send its own, so a protocol the
-  stack does not handle, such as LLDP, is an application of the integrator,
-  built on the packet formats. DHCP is one too, but almost every host needs
-  it, so barewire ships a client. It does no I/O either.
+- **What the stack does not handle stays possible on the link.** The
+  integrator sees every frame before the stack and can send its own, so a
+  protocol of the link that the stack does not handle, such as LLDP, is an
+  application of the integrator, built on the packet formats. Above IP, a
+  protocol needs the stack's routes and neighbors, so it goes through one
+  of the stack's sockets.
+- **DHCP works on both sides.** Before a host has an address, its DHCP
+  client sends and receives frames of its own; once it has one, it renews
+  through a UDP socket, which reaches the server through the stack's routes
+  and neighbors. Almost every host needs it, so barewire ships a client,
+  and the packet formats include its messages. It does no I/O either: the
+  integrator hands it frames and the time, and gives the stack the address
+  and the routes the client obtains.
 
 ## Frames are lent
 
@@ -128,7 +140,9 @@ wait(stack.next_deadline(), &device);
   device states what it can do when its interface is created. With no
   offloads the metadata is empty and the stack does the work.
 - **A frame can be larger than the MTU**, when the device joins or splits
-  segments, but it is never spread over several buffers.
+  segments, but it is never spread over several buffers. On `AF_XDP`,
+  which joins and splits no segments, it means that a jumbo frame needs
+  chunks that large, backed by huge pages.
 - **Receiving does not send.** A received frame only changes state; frames
   go out when the device has room. So the loop works in batches: receive
   several, send several, tell the card once. Each turn handles a bounded
@@ -150,25 +164,40 @@ wait(stack.next_deadline(), &device);
 An instance belongs to one thread at a time. It has no locks and no atomics.
 It can move to another thread, and cannot be shared.
 
-More cores means more instances: one per queue of the card, which spreads
-flows by a hash of their addresses and ports. Instances share no memory.
-Each one knows how the card spreads flows, as configuration that does not
-change while it runs, so any instance can tell which one owns a
-connection: the one the card delivers it to.
+More cores means more instances, each reading its own queues of the cards.
+A card spreads flows over its queues by a hash of their addresses and
+ports. Instances share no memory. When an interface is added, it is told
+how its card spreads flows, as a table from hashes to instances, and that
+does not change while the interface exists: a card that spread flows
+another way would deliver open connections to instances that do not hold
+them. The integrator sets it on the card, or reads it from the card; a
+card that allows neither leaves it unknown.
 
 - **A connection is born where its packets arrive.** One that arrives
   belongs to the instance that receives it. One that is opened picks its
   local port so that the hash brings the answers back to the instance
   that opened it, so two instances never pick the same connection.
+- **When the hash is unknown, the port tells.** Each instance opens
+  connections only from a share of the ports that is its own, such as
+  every Nth port with N instances. The answers land anywhere, and the
+  instance that receives one passes it on by its port. An echo socket uses
+  its identifier as a port.
 - **What arrives at the wrong instance is passed on.** An ICMP error is
   spread by its addresses alone, but belongs to the connection it quotes.
   For each received frame the instance says whether it belongs here, to
   another instance, or to all of them, and the integrator passes it on.
-- **Every instance learns the neighbors.** An ARP or NDP frame goes to all
-  of them; the ones it was passed to learn from it and do not reply.
-- **What belongs to no connection is handled where it lands**, such as an
-  echo request, or a connection arriving at a listening socket, of which
-  each instance holds one.
+  What has nothing to tell its instance by, such as an error about a
+  connection that arrived through a card whose hash is unknown, goes to
+  all of them.
+- **Every instance learns the neighbors.** An ARP, NDP or MLD frame goes
+  to all of them: the instance that received it replies, and the ones it
+  was passed to only learn from it. They all have the same addresses, so
+  one reply serves them all.
+- **What waits for any peer is in every instance.** A listening socket, or
+  a UDP socket bound without a peer, has a copy in each instance, and the
+  application reads them all. What belongs to no connection is handled
+  where it lands, such as an echo request, or a connection arriving at a
+  listening socket.
 - **A reassembled datagram that belongs to another instance is dropped.**
   Fragments are spread by their addresses, so all of them reach one
   instance. TCP avoids fragments, so this only reaches large UDP
@@ -187,13 +216,14 @@ the lock is never held while waiting.
 
 - **The heap holds what lives as long as a connection or a table entry**,
   reserved when it is created and freed when it closes. Nothing is reserved
-  per packet: a datagram being reassembled is an entry of its own table,
-  and replies wait in slots reserved with their interface.
+  per packet: replies wait in slots reserved with their interface.
 - **A socket's buffers take memory only while they hold data.** They start
   empty, grow up to the socket's limit, and give the memory back when the
   data is read or acknowledged, so an idle connection costs only its state.
   The memory comes in blocks that the instance keeps to use again, so this
-  does not reach the heap with every packet either.
+  does not reach the heap with every packet either. A datagram being
+  reassembled holds its fragments in the same blocks, under the same limit
+  as the buffers of the sockets.
 - **Lookups do not grow with the tables.** Finding a connection or a
   neighbor is a hash lookup, and a timer costs the same with ten connections
   or a million.
@@ -247,27 +277,56 @@ interface is dropped, and so is a neighbor's question about it, so the
 addresses of one network cannot be reached from another. An address that has
 to be reached through several interfaces is added to each of them.
 
-The loopback is an interface with no device and no neighbors: what it sends,
-the integrator gives back as received. Each instance has its own, for what
-the instance sends to a loopback address or to one of its own, so it alone
+An interface is of one of two kinds. An Ethernet interface has a MAC
+address and neighbors, found with ARP and NDP. An IP interface has no link
+layer: its frames are bare IP packets, as a TUN device carries them.
+
+The loopback is an IP interface with no device: what it sends, the
+integrator gives back as received. Each instance has its own, for what the
+instance sends to a loopback address or to one of its own, so it alone
 takes packets for any address of its instance.
 
 Choosing addresses is configuration, and happens outside: DHCP, router
 advertisements, and checking that an address is free before it is given
-to the stack. Taking part in the link with the addresses it has belongs
-to the stack: answering neighbors, and the MLD reports that make switches
-deliver neighbor solicitations.
+to the stack. Whoever checks an IPv6 address also sends, with frames of
+its own, the MLD report that lets the answer reach it.
+
+Taking part in the link with the addresses it has belongs to the stack:
+answering neighbors, and for each IPv6 address joining the multicast
+groups it needs, with the MLD reports that make switches deliver neighbor
+solicitations. The stack says which link-layer multicast addresses each
+interface has to receive, so that the integrator lets them through the
+card.
+
+Another host that uses one of the stack's addresses is a conflict: the
+stack says so, and defends the address with an announcement at most once
+every 10 seconds. Giving the address up is decided outside, as choosing
+it was.
 
 TCP is the one servers run today: window scaling, selective
 acknowledgements, timestamps, and current loss recovery and congestion
 control. The aim is complete, not minimal: what makes real connections
 faster, and current hosts already do, belongs.
 
+What the network says about a path stays with the connection it is about.
+TCP keeps the path MTU of each connection, and probes for it when the
+messages that would report it do not arrive. The stack keeps no cache of
+destinations: over IPv4 a UDP datagram goes without the don't fragment
+flag, so routers can split it, and over IPv6 the stack splits what exceeds
+1280 bytes, which every IPv6 link carries. Redirects are ignored, and
+counted: the router that sends one forwards the packet anyway.
+
 ## The network is hostile
 
 - **No received byte can cause a panic.** A view checks its length when it
   is built, and the stack checks every value before trusting it.
 - **Limits bound what a peer can make the stack remember.**
+- **An ICMP error is believed only by the connection it quotes**, and only
+  if it quotes data that connection has in flight, so a forged one cannot
+  shrink or end another.
+- **ICMP errors and TCP challenge acknowledgements have a rate**: each
+  instance draws them from a budget that refills with time, set like any
+  other limit, so a flood cannot make the stack send them without end.
 - **A flood of connection requests costs no memory.** When half-open
   connections reach their limit, the stack answers with a SYN cookie made
   from its seed instead of remembering the request. A connection born
@@ -285,7 +344,9 @@ faster, and current hosts already do, belongs.
 - Microcontrollers and systems without a heap, which
   [smoltcp](https://github.com/smoltcp-rs/smoltcp) already serves.
 - Forwarding between interfaces, as a router or a bridge does. Not for now.
-- Links other than Ethernet.
+- Multicast groups beyond the ones its own addresses need, IGMP, and IPv4
+  broadcasts to applications. Not for now.
+- Links other than Ethernet and bare IP.
 - The POSIX sockets API (`socket`, `recv`, file descriptors) in the stack
   itself, or running existing programs over barewire unchanged. An adapter
   outside the stack can offer it.
