@@ -25,6 +25,13 @@ name = "barewire-linux"
 version = "0.1.0"
 
 [[package]]
+name = "barewire-memory"
+version = "0.1.0"
+dependencies = [
+ "barewire",
+]
+
+[[package]]
 name = "barewire-packet"
 version = "0.1.0"
 

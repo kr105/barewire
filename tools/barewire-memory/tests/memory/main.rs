@@ -1,0 +1,327 @@
+//! Memory failures and allocation-free operation through the public stack API
+
+use std::fmt::Debug;
+use std::net::Ipv4Addr;
+
+use barewire::packet::arp::Operation;
+use barewire::{DropReason, Drops, Error, InterfaceConfig, Received};
+
+mod allocator;
+mod host;
+
+use host::{CONFIG, Host, IP, PEER, address, arp, other_addresses, ping};
+
+/// Count allocations on a successful run, then fail each on a fresh host
+/// and retry on the same host
+fn check_failures<T>(
+    setup: impl Fn() -> Host,
+    operation: impl Fn(&mut Host) -> T,
+    failed: impl Fn(&mut Host, T),
+    succeeded: impl Fn(&mut Host, T),
+) -> usize {
+    let mut host = setup();
+    let (calls, result) = allocator::count(|| operation(&mut host));
+    succeeded(&mut host, result);
+    for n in 1..=calls {
+        let mut host = setup();
+        let result = allocator::fail_at(n, || operation(&mut host));
+        failed(&mut host, result);
+        let retry = operation(&mut host);
+        succeeded(&mut host, retry);
+    }
+    calls
+}
+
+fn check_change<T: Debug>(
+    setup: impl Fn() -> Host,
+    change: impl Fn(&mut Host) -> Result<T, Error>,
+    unchanged: impl Fn(&mut Host),
+    changed: impl Fn(&mut Host, T),
+) {
+    let calls = check_failures(
+        setup,
+        change,
+        |host, result| {
+            assert_eq!(result.unwrap_err(), Error::OutOfMemory);
+            unchanged(host);
+        },
+        |host, result| changed(host, result.unwrap()),
+    );
+    assert!(calls > 0, "the configuration change made no allocations");
+}
+
+fn with_pending_reply() -> Host {
+    let mut host = Host::connected();
+    assert_eq!(host.receive(&arp(Operation::REQUEST, PEER, IP)), Received::Handled);
+    host
+}
+
+#[test]
+fn adding_an_interface_keeps_the_first_one_working() {
+    // The lists of interfaces grow only at some sizes
+    for others in 0..=4 {
+        check_change(
+            || {
+                let mut host = with_pending_reply();
+                for _ in 0..others {
+                    host.stack.add_interface(CONFIG).unwrap();
+                }
+                host
+            },
+            |host| host.stack.add_interface(CONFIG),
+            |host| host.expect_arp(Operation::REPLY, PEER),
+            |host, new| {
+                assert_ne!(new, host.id);
+                host.stack.add_address(new, IP, 24).unwrap();
+                assert_eq!(host.receive(&ping(PEER)), Received::Handled);
+            },
+        );
+    }
+}
+
+#[test]
+fn reconfiguration_preserves_queued_replies_and_neighbors_on_failure() {
+    let config = InterfaceConfig {
+        max_neighbors: 0,
+        ..CONFIG
+    };
+    check_change(
+        with_pending_reply,
+        |host| host.stack.configure_interface(host.id, config),
+        |host| {
+            host.expect_arp(Operation::REPLY, PEER);
+            assert_eq!(host.receive(&ping(PEER)), Received::Handled);
+            host.expect_echo_reply(PEER);
+        },
+        |host, ()| {
+            assert_eq!(host.transmit(), None);
+            assert_eq!(
+                host.receive(&ping(PEER)),
+                Received::Dropped(DropReason::NeighborTableFull)
+            );
+        },
+    );
+}
+
+#[test]
+fn adding_an_address_is_atomic() {
+    // Each table grows at a different number of networks
+    for networks in 0..=8 {
+        check_change(
+            || {
+                let mut host = Host::new(CONFIG);
+                host.add_networks(host.id, networks);
+                host
+            },
+            |host| host.stack.add_address(host.id, IP, 24),
+            |host| {
+                assert_eq!(host.receive(&ping(PEER)), Received::Dropped(DropReason::NotForUs));
+                for ip in other_addresses(networks) {
+                    let request = arp(Operation::REQUEST, PEER, ip);
+                    assert_eq!(host.receive(&request), Received::Handled, "lost {ip}");
+                    host.expect_arp(Operation::REPLY, PEER);
+                }
+            },
+            |host, ()| {
+                assert_eq!(
+                    host.receive(&ping(PEER)),
+                    Received::Dropped(DropReason::UnknownNeighbor)
+                );
+                host.expect_arp(Operation::REQUEST, PEER);
+            },
+        );
+    }
+}
+
+#[test]
+fn removing_a_shared_address_does_not_allocate() {
+    // Its entry stays for the other interface, even in a table with no room left
+    for networks in 0..=8 {
+        let mut host = Host::connected();
+        let other = host.stack.add_interface(CONFIG).unwrap();
+        host.stack.add_address(other, IP, 24).unwrap();
+        host.add_networks(other, networks);
+        let (calls, result) = allocator::count(|| host.stack.remove_address(host.id, IP));
+        result.unwrap();
+        assert_eq!(calls, 0);
+    }
+}
+
+#[test]
+fn a_failed_prefix_change_keeps_the_old_network() {
+    let peer = address(200);
+    check_change(
+        Host::connected,
+        |host| host.stack.add_address(host.id, IP, 25),
+        |host| {
+            assert_eq!(
+                host.receive(&ping(peer)),
+                Received::Dropped(DropReason::UnknownNeighbor)
+            );
+            host.expect_arp(Operation::REQUEST, peer);
+        },
+        |host, ()| {
+            assert_eq!(host.stack.next_deadline(), None);
+            assert_eq!(host.receive(&ping(peer)), Received::Dropped(DropReason::NoRoute));
+        },
+    );
+}
+
+#[test]
+fn a_failed_route_does_not_install_the_gateway() {
+    fn with_default_route_elsewhere() -> Host {
+        let mut host = with_pending_reply();
+        let other = host.stack.add_interface(CONFIG).unwrap();
+        host.stack
+            .add_route(other, Ipv4Addr::UNSPECIFIED, 0, Some(PEER))
+            .unwrap();
+        host
+    }
+
+    let remote = ping(Ipv4Addr::new(192, 0, 2, 1));
+    for setup in [with_pending_reply, with_default_route_elsewhere] {
+        check_change(
+            setup,
+            |host| host.stack.add_route(host.id, Ipv4Addr::UNSPECIFIED, 0, Some(PEER)),
+            |host| {
+                host.expect_arp(Operation::REPLY, PEER);
+                assert_eq!(host.receive(&remote), Received::Dropped(DropReason::NoRoute));
+            },
+            |host, ()| {
+                assert_eq!(host.receive(&remote), Received::Handled);
+                host.expect_echo_reply(PEER);
+            },
+        );
+    }
+}
+
+/// Check both the first insertion and replacements that need to grow the table
+fn check_insertions(frame: &[u8], failed: impl Fn(&mut Host, Received), succeeded: impl Fn(&mut Host, Received)) {
+    let mut replacements = 0;
+    // Try several table sizes so the test does not need the hash map's growth policy
+    for size in 0..=32 {
+        let neighbors = (10..10 + size).map(address);
+        let calls = check_failures(
+            || {
+                let mut host = Host::new(InterfaceConfig {
+                    max_neighbors: usize::from(size.max(1)),
+                    ..CONFIG
+                });
+                host.stack.add_address(host.id, IP, 24).unwrap();
+                for ip in neighbors.clone() {
+                    host.learn(ip);
+                }
+                host.now = CONFIG.confirm_neighbors_after;
+                host
+            },
+            |host| host.receive(frame),
+            |host, result| {
+                failed(host, result);
+                assert_eq!(host.stack.next_deadline(), None);
+                assert_eq!(host.transmit(), None);
+
+                // Only entries still in the table accept an ARP reply
+                for ip in neighbors.clone() {
+                    assert_eq!(host.receive(&arp(Operation::REPLY, ip, IP)), Received::Handled);
+                }
+                let reply = host.receive(&arp(Operation::REPLY, PEER, IP));
+                assert_eq!(reply, Received::Dropped(DropReason::Unsolicited));
+                host.now += CONFIG.confirm_neighbors_after;
+            },
+            &succeeded,
+        );
+        if size == 0 {
+            assert!(calls > 0, "the first insertion made no allocations");
+        } else {
+            replacements += calls;
+        }
+    }
+    assert!(replacements > 0, "no replacement needed an allocation");
+}
+
+#[test]
+fn a_failed_lookup_keeps_old_neighbors_and_schedules_no_request() {
+    check_insertions(
+        &ping(PEER),
+        |host, result| {
+            assert_eq!(result, Received::Dropped(DropReason::OutOfMemory));
+            let counters = host.stack.counters(host.id).unwrap();
+            assert_eq!(counters.not_learned, 0);
+            assert_eq!(
+                counters.drops,
+                Drops {
+                    out_of_memory: 1,
+                    ..Drops::default()
+                }
+            );
+        },
+        |host, result| {
+            assert_eq!(result, Received::Dropped(DropReason::UnknownNeighbor));
+            assert_eq!(host.stack.next_deadline(), Some(host.now));
+            host.expect_arp(Operation::REQUEST, PEER);
+        },
+    );
+}
+
+#[test]
+fn failed_learning_keeps_old_neighbors_and_still_answers_arp() {
+    check_insertions(
+        &arp(Operation::REQUEST, PEER, IP),
+        |host, result| {
+            assert_eq!(result, Received::Handled);
+            host.expect_arp(Operation::REPLY, PEER);
+            let counters = host.stack.counters(host.id).unwrap();
+            assert_eq!(counters.not_learned, 1);
+            assert_eq!(counters.drops, Drops::default());
+        },
+        |host, result| {
+            assert_eq!(result, Received::Handled);
+            host.expect_arp(Operation::REPLY, PEER);
+            assert_eq!(host.receive(&ping(PEER)), Received::Handled);
+            host.expect_echo_reply(PEER);
+        },
+    );
+}
+
+#[test]
+fn pings_from_a_known_neighbor_do_not_allocate() {
+    let mut host = Host::connected();
+    host.learn(PEER);
+    let request = ping(PEER);
+    let (calls, ()) = allocator::count(|| {
+        for _ in 0..1_000 {
+            assert_eq!(host.receive(&request), Received::Handled);
+            host.expect_echo_reply(PEER);
+        }
+    });
+    assert_eq!(calls, 0);
+}
+
+#[test]
+fn changing_gateways_reuses_all_reply_slots() {
+    let mut host = Host::connected();
+    let mut gateway = PEER;
+    let other = address(254);
+    host.learn(gateway);
+    host.learn(other);
+    let remote = ping(Ipv4Addr::new(192, 0, 2, 1));
+    let set_gateway = |host: &mut Host, ip| {
+        host.stack
+            .add_route(host.id, Ipv4Addr::UNSPECIFIED, 0, Some(ip))
+            .unwrap();
+    };
+    set_gateway(&mut host, gateway);
+    let (calls, ()) = allocator::count(|| {
+        for _ in 0..1_000 {
+            for _ in 0..CONFIG.reply_slots {
+                assert_eq!(host.receive(&remote), Received::Handled);
+            }
+            set_gateway(&mut host, gateway);
+            assert!(host.stack.next_deadline().is_some());
+            gateway = if gateway == PEER { other } else { PEER };
+            set_gateway(&mut host, gateway);
+            assert_eq!(host.stack.next_deadline(), None);
+        }
+    });
+    assert_eq!(calls, 0);
+}

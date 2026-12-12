@@ -1683,26 +1683,12 @@ mod tests {
     }
 
     #[test]
-    fn running_out_of_memory_changes_nothing() {
-        let (mut stack, interface) = new_stack(CONFIG);
-        receive(&mut stack, interface, &ARP_REQUEST);
-        for (mtu, reply_slots) in [
-            (usize::MAX, 8), // overflows with the Ethernet header
-            (usize::MAX / 2, 8),
-            (1500, usize::MAX),
-        ] {
-            let config = InterfaceConfig {
-                mac: PEER_MAC,
-                mtu,
-                reply_slots,
-                ..CONFIG
-            };
-            assert_eq!(stack.add_interface(config), Err(Error::OutOfMemory));
-            assert_eq!(stack.configure_interface(interface, config), Err(Error::OutOfMemory));
-        }
-        receive(&mut stack, interface, &ARP_REQUEST); // the MAC is the same as for the one that waits
-        assert_eq!(transmit(&mut stack, interface).unwrap(), ARP_REPLY);
-        assert_eq!(transmit(&mut stack, interface).unwrap(), ARP_REPLY);
+    fn an_mtu_that_overflows_the_frame_length_is_refused() {
+        let config = InterfaceConfig {
+            mtu: usize::MAX,
+            ..CONFIG
+        };
+        assert_eq!(Stack::new([0; 16]).add_interface(config), Err(Error::OutOfMemory));
     }
 
     #[test]

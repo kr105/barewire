@@ -1,0 +1,21 @@
+[package]
+name = "barewire-memory"
+description = "Allocation failure tests for barewire"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dev-dependencies]
+barewire = { path = "../../crates/barewire" }
+
+# Only the test allocator implements the unsafe GlobalAlloc contract
+[lints.rust]
+unsafe_code = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+undocumented_unsafe_blocks = "warn"
