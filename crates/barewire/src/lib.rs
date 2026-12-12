@@ -30,6 +30,8 @@ pub enum Error {
     OutOfMemory,
     /// The stack has no such interface
     UnknownInterface,
+    /// The MTU is below the [IPv4 minimum](packet::ipv4::MIN_MTU)
+    InvalidMtu,
     /// The address cannot be assigned to an interface
     InvalidAddress,
     /// The prefix is longer than the address, 0 for an address, or too short for
@@ -42,6 +44,7 @@ impl fmt::Display for Error {
         match self {
             Self::OutOfMemory => f.write_str("out of memory"),
             Self::UnknownInterface => f.write_str("unknown interface"),
+            Self::InvalidMtu => write!(f, "MTU must be at least {} bytes", packet::ipv4::MIN_MTU),
             Self::InvalidAddress => f.write_str("invalid address"),
             Self::InvalidPrefix => f.write_str("invalid prefix"),
         }

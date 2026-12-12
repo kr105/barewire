@@ -62,8 +62,9 @@ impl Stack {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::OutOfMemory`] if there is not enough memory. Nothing is
-    /// added.
+    /// Returns [`Error::InvalidMtu`] if the [`mtu`](InterfaceConfig::mtu) is too
+    /// small for IPv4 or [`Error::OutOfMemory`] if there is not enough memory.
+    /// Nothing is added on error
     pub fn add_interface(&mut self, config: InterfaceConfig) -> Result<InterfaceId, Error> {
         let interface = Interface::new(config, self.seed)?;
         self.interfaces.try_reserve_exact(1).map_err(|_| Error::OutOfMemory)?;
@@ -81,9 +82,10 @@ impl Stack {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::OutOfMemory`] if there is not enough memory, and
-    /// [`Error::UnknownInterface`] if the stack has no such interface. Nothing
-    /// changes.
+    /// Returns [`Error::UnknownInterface`] if the stack has no such interface,
+    /// [`Error::InvalidMtu`] if the [`mtu`](InterfaceConfig::mtu) is too small
+    /// for IPv4 or [`Error::OutOfMemory`] if there is not enough memory.
+    /// Nothing changes on error
     pub fn configure_interface(&mut self, id: InterfaceId, config: InterfaceConfig) -> Result<(), Error> {
         let interface = self.interfaces.get_mut(id.0).ok_or(Error::UnknownInterface)?;
         interface.configure(config)
@@ -558,10 +560,13 @@ mod tests {
         }
 
         // the largest reply that fits the MTU, and one byte more
-        for (mtu, data_len) in [(1300, 1272), (9000, 8972)] {
-            let (mut stack, interface) = stack_with_peer(InterfaceConfig { mtu, ..CONFIG });
-            receive(&mut stack, interface, &ping(1, data_len + 1));
-            assert_eq!(transmit(&mut stack, interface), None);
+        for (mtu, data_len) in [(68, 40), (1300, 1272), (9000, 8972)] {
+            let (mut stack, interface) = new_stack(InterfaceConfig { mtu, ..CONFIG });
+            let received = receive(&mut stack, interface, &ping(1, data_len + 1));
+            assert_eq!(received, Received::Dropped(DropReason::ReplyTooLong));
+            assert_eq!(transmit(&mut stack, interface), None); // no pointless ARP request
+            receive(&mut stack, interface, &ARP_REQUEST);
+            assert_eq!(transmit(&mut stack, interface).unwrap(), ARP_REPLY);
             receive(&mut stack, interface, &ping(1, data_len));
             let reply = transmit(&mut stack, interface).unwrap();
             assert_eq!(reply.len(), ethernet::HEADER_LEN + mtu);
@@ -570,18 +575,14 @@ mod tests {
             assert_eq!(counters.drops.reply_too_long, 1);
         }
 
-        // nothing fits, or there is nowhere to wait: neither sends a reply nor
-        // asks for an unknown neighbor
-        for (mtu, reply_slots, ping_drop) in [(0, 8, DropReason::ReplyTooLong), (1500, 0, DropReason::NoReplySlot)] {
-            let (mut stack, interface) = new_stack(InterfaceConfig {
-                mtu,
-                reply_slots,
-                ..CONFIG
-            });
-            let received = receive(&mut stack, interface, &ECHO_REQUEST);
-            assert_eq!(received, Received::Dropped(ping_drop));
-            assert_eq!(transmit(&mut stack, interface), None);
-            receive(&mut stack, interface, &ARP_REQUEST);
+        // without slots the stack neither sends a reply nor asks for a neighbor
+        let (mut stack, interface) = new_stack(InterfaceConfig {
+            reply_slots: 0,
+            ..CONFIG
+        });
+        for frame in [&ECHO_REQUEST[..], &ARP_REQUEST[..]] {
+            let received = receive(&mut stack, interface, frame);
+            assert_eq!(received, Received::Dropped(DropReason::NoReplySlot));
             assert_eq!(transmit(&mut stack, interface), None);
         }
 
@@ -703,6 +704,27 @@ mod tests {
             },
         };
         assert_eq!(stack.counters(interface), Ok(&counters));
+    }
+
+    #[test]
+    fn an_invalid_mtu_leaves_replies_and_arp_retries_intact() {
+        let (mut stack, id) = stack_with_peer(CONFIG);
+        let other = Ipv4Addr::new(10, 77, 0, 3);
+        let ask = arp(Operation::REQUEST, MAC, IP, other);
+        receive(&mut stack, id, &ping_from(other));
+        assert_eq!(transmit(&mut stack, id).unwrap(), ask);
+        receive(&mut stack, id, &ECHO_REQUEST);
+
+        let small = InterfaceConfig { mtu: 67, ..CONFIG };
+        assert_eq!(stack.add_interface(small), Err(Error::InvalidMtu));
+        assert_eq!(stack.configure_interface(id, small), Err(Error::InvalidMtu));
+        assert_eq!(transmit(&mut stack, id).unwrap(), ECHO_REPLY);
+        assert_eq!(stack.next_deadline(), Some(SECOND));
+        assert_eq!(stack.counters(id).unwrap().drops.reconfigured, 0);
+
+        let minimum = InterfaceConfig { mtu: 68, ..CONFIG };
+        stack.configure_interface(id, minimum).unwrap();
+        assert_eq!(transmit_at(SECOND, &mut stack, id).unwrap(), ask);
     }
 
     #[test]

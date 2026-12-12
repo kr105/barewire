@@ -26,6 +26,9 @@ mod field {
 /// Length of a header without options
 pub const MIN_HEADER_LEN: usize = field::DESTINATION.end;
 
+/// Minimum MTU for IPv4 (RFC 791, section 3.2)
+pub const MIN_MTU: usize = 68;
+
 /// The don't fragment flag, in the flags and fragment offset field
 const DONT_FRAGMENT: u16 = 0x4000;
 

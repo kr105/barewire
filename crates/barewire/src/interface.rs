@@ -24,6 +24,8 @@ pub struct InterfaceConfig {
     /// The MAC address
     pub mac: MacAddress,
     /// The length of the longest packet it sends, without the Ethernet header
+    ///
+    /// At least [68 bytes](packet::ipv4::MIN_MTU) for IPv4
     pub mtu: usize,
     /// How many replies can wait to be sent
     ///
@@ -38,7 +40,15 @@ pub struct InterfaceConfig {
 }
 
 impl InterfaceConfig {
-    /// Reserves the memory of the replies
+    /// Checks that the MTU meets the IPv4 minimum
+    fn validate(&self) -> Result<(), Error> {
+        if self.mtu < packet::ipv4::MIN_MTU {
+            return Err(Error::InvalidMtu);
+        }
+        Ok(())
+    }
+
+    /// Reserves one frame buffer per reply slot
     fn reserve_replies(&self) -> Result<Replies, Error> {
         let slot_len = self.mtu.checked_add(ethernet::HEADER_LEN).ok_or(Error::OutOfMemory)?;
         Replies::new(self.reply_slots, slot_len).map_err(|_| Error::OutOfMemory)
@@ -58,6 +68,7 @@ pub(crate) struct Interface {
 impl Interface {
     /// Creates an interface without addresses
     pub(crate) fn new(config: InterfaceConfig, seed: Seed) -> Result<Self, Error> {
+        config.validate()?;
         Ok(Self {
             config,
             neighbors: Neighbors::new(config.max_neighbors, config.confirm_neighbors_after, seed),
@@ -70,6 +81,7 @@ impl Interface {
     /// Changes the configuration, drops the replies that wait, and forgets the
     /// neighbors that no longer fit
     pub(crate) fn configure(&mut self, config: InterfaceConfig) -> Result<(), Error> {
+        config.validate()?;
         let replies = config.reserve_replies()?;
         self.counters.drops.reconfigured += self.replies.waiting() as u64;
         self.replies = replies;
