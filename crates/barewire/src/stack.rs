@@ -6,7 +6,7 @@ use core::time::Duration;
 
 use crate::counters::{Counters, DropReason};
 use crate::interface::{Interface, InterfaceConfig};
-use crate::routes::Routes;
+use crate::routes::{AddressChange, Routes};
 use crate::{Error, Seed};
 
 mod ipv4;
@@ -77,8 +77,8 @@ impl Stack {
     /// Changes the configuration of an interface, which keeps its addresses and
     /// its routes
     ///
-    /// The replies that wait to be sent are dropped: they were written with the
-    /// configuration it had. The neighbors that no longer fit are forgotten.
+    /// A new configuration drops queued replies and forgets neighbors that no
+    /// longer fit. Applying the same configuration leaves the interface unchanged
     ///
     /// # Errors
     ///
@@ -112,12 +112,26 @@ impl Stack {
     /// changes.
     pub fn add_address(&mut self, id: InterfaceId, ip: Ipv4Addr, prefix_len: u8) -> Result<(), Error> {
         let interface = self.interfaces.get_mut(id.0).ok_or(Error::UnknownInterface)?;
-        self.routes.add_address(id, ip, prefix_len)?;
-        interface.forget_unreachable_neighbors(self.routes.of(id));
-        for interface in &mut self.interfaces {
-            interface.forget_neighbor(ip); // it is the stack's now
+        let change = self.routes.add_address(id, ip, prefix_len)?;
+        if change == AddressChange::Unchanged {
+            return Ok(());
+        }
+
+        interface.routes_changed(self.routes.of(id));
+        if change == AddressChange::BecameLocal {
+            self.notify_other_interfaces(id, ip);
         }
         Ok(())
+    }
+
+    /// Tells the other interfaces that `ip` is now the stack's, as they may have
+    /// used it as a destination or gateway
+    fn notify_other_interfaces(&mut self, owner: InterfaceId, ip: Ipv4Addr) {
+        for (index, other) in self.interfaces.iter_mut().enumerate() {
+            if index != owner.0 {
+                other.address_became_local(ip);
+            }
+        }
     }
 
     /// Removes an address from an interface, if it has it
@@ -127,8 +141,9 @@ impl Stack {
     /// Returns [`Error::UnknownInterface`] if the stack has no such interface.
     pub fn remove_address(&mut self, id: InterfaceId, ip: Ipv4Addr) -> Result<(), Error> {
         let interface = self.interfaces.get_mut(id.0).ok_or(Error::UnknownInterface)?;
-        self.routes.remove_address(id, ip);
-        interface.forget_unreachable_neighbors(self.routes.of(id));
+        if self.routes.remove_address(id, ip) {
+            interface.routes_changed(self.routes.of(id));
+        }
         Ok(())
     }
 
@@ -153,8 +168,9 @@ impl Stack {
         gateway: Option<Ipv4Addr>,
     ) -> Result<(), Error> {
         let interface = self.interfaces.get_mut(id.0).ok_or(Error::UnknownInterface)?;
-        self.routes.add_route(id, network, prefix_len, gateway)?;
-        interface.forget_unreachable_neighbors(self.routes.of(id));
+        if self.routes.add_route(id, network, prefix_len, gateway)? {
+            interface.routes_changed(self.routes.of(id));
+        }
         Ok(())
     }
 
@@ -169,8 +185,9 @@ impl Stack {
     /// has no such interface.
     pub fn remove_route(&mut self, id: InterfaceId, network: Ipv4Addr, prefix_len: u8) -> Result<(), Error> {
         let interface = self.interfaces.get_mut(id.0).ok_or(Error::UnknownInterface)?;
-        self.routes.remove_route(id, network, prefix_len)?;
-        interface.forget_unreachable_neighbors(self.routes.of(id));
+        if self.routes.remove_route(id, network, prefix_len)? {
+            interface.routes_changed(self.routes.of(id));
+        }
         Ok(())
     }
 
@@ -180,6 +197,10 @@ impl Stack {
     /// [`transmit`](Self::transmit), in one of the interface's
     /// [`reply_slots`](InterfaceConfig::reply_slots). What is dropped, and
     /// why, also goes to the interface's [`counters`](Self::counters).
+    ///
+    /// Changing an interface's addresses or routes drops its queued replies.
+    /// When an address first becomes local, all interfaces drop their queued
+    /// replies. Repeating the same configuration leaves the queues intact
     ///
     /// # Errors
     ///
@@ -704,6 +725,95 @@ mod tests {
             },
         };
         assert_eq!(stack.counters(interface), Ok(&counters));
+    }
+
+    #[test]
+    fn removing_a_shared_address_drops_replies_only_on_that_interface() {
+        let config = InterfaceConfig {
+            reply_slots: 2,
+            ..CONFIG
+        };
+        let (mut stack, a) = new_stack(config);
+        let b = stack.add_interface(config).unwrap();
+        stack.add_address(b, IP, 24).unwrap();
+        for id in [a, b] {
+            receive(&mut stack, id, &ARP_REQUEST);
+            receive(&mut stack, id, &ECHO_REQUEST);
+        }
+
+        stack.remove_address(a, IP).unwrap();
+        assert_eq!(stack.counters(a).unwrap().drops.reconfigured, 2);
+        assert_eq!(transmit(&mut stack, a), None);
+        assert_eq!(transmit(&mut stack, b).unwrap(), ARP_REPLY);
+        assert_eq!(transmit(&mut stack, b).unwrap(), ECHO_REPLY);
+
+        // Both slots are free again
+        stack.add_address(a, IP, 24).unwrap();
+        assert_eq!(receive(&mut stack, a, &ARP_REQUEST), Received::Handled);
+        assert_eq!(receive(&mut stack, a, &ECHO_REQUEST), Received::Handled);
+    }
+
+    #[test]
+    fn a_route_change_drops_the_replies_that_wait() {
+        let (mut stack, id) = stack_with_peer(CONFIG);
+        let anywhere = Ipv4Addr::UNSPECIFIED;
+        let ping = ping_from(Ipv4Addr::new(192, 0, 2, 1));
+        stack.add_route(id, anywhere, 0, Some(PEER_IP)).unwrap();
+        assert_eq!(receive(&mut stack, id, &ping), Received::Handled);
+        let gateway = Ipv4Addr::new(10, 77, 0, 254);
+        stack.add_route(id, anywhere, 0, Some(gateway)).unwrap();
+        assert_eq!(transmit(&mut stack, id), None); // nothing goes to the old gateway
+
+        stack.add_route(id, anywhere, 0, Some(PEER_IP)).unwrap();
+        assert_eq!(receive(&mut stack, id, &ping), Received::Handled);
+        stack.remove_route(id, anywhere, 0).unwrap();
+        assert_eq!(transmit(&mut stack, id), None);
+    }
+
+    #[test]
+    fn only_a_new_local_address_drops_replies_on_other_interfaces() {
+        let (mut stack, a) = stack_with_peer(CONFIG);
+        let b = stack.add_interface(CONFIG).unwrap();
+        assert_eq!(receive(&mut stack, a, &ECHO_REQUEST), Received::Handled);
+
+        // Sharing the address and changing its prefix only affect b
+        stack.add_address(b, IP, 24).unwrap();
+        receive(&mut stack, b, &ARP_REQUEST);
+        stack.add_address(b, IP, 25).unwrap();
+        assert_eq!(transmit(&mut stack, b), None);
+        assert_eq!(stack.counters(b).unwrap().drops.reconfigured, 1);
+        assert_eq!(transmit(&mut stack, a).unwrap(), ECHO_REPLY);
+
+        assert_eq!(receive(&mut stack, a, &ECHO_REQUEST), Received::Handled);
+        stack.add_address(b, PEER_IP, 32).unwrap();
+        assert_eq!(transmit(&mut stack, a), None); // the reply went to an address that is now the stack's
+        assert_eq!(stack.counters(a).unwrap().drops.reconfigured, 1);
+    }
+
+    #[test]
+    fn the_same_configuration_keeps_the_replies() {
+        let (mut stack, a) = new_stack(CONFIG);
+        let b = stack.add_interface(CONFIG).unwrap();
+        let anywhere = Ipv4Addr::UNSPECIFIED;
+        stack.add_address(b, IP, 24).unwrap();
+        stack.add_route(a, anywhere, 0, Some(PEER_IP)).unwrap();
+        for id in [a, b] {
+            receive(&mut stack, id, &ARP_REQUEST);
+            receive(&mut stack, id, &ECHO_REQUEST);
+        }
+
+        stack.configure_interface(a, CONFIG).unwrap();
+        stack.add_address(a, IP, 24).unwrap();
+        stack.remove_address(a, PEER_IP).unwrap();
+        stack.add_route(a, anywhere, 0, Some(PEER_IP)).unwrap();
+        stack.remove_route(a, Ipv4Addr::new(10, 77, 0, 0), 24).unwrap(); // connected only
+        stack.remove_route(b, anywhere, 0).unwrap(); // only a has this route
+
+        for id in [a, b] {
+            assert_eq!(stack.counters(id).unwrap().drops.reconfigured, 0);
+            assert_eq!(transmit(&mut stack, id).unwrap(), ARP_REPLY);
+            assert_eq!(transmit(&mut stack, id).unwrap(), ECHO_REPLY);
+        }
     }
 
     #[test]

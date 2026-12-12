@@ -158,6 +158,13 @@ wait(stack.next_deadline(), &device);
   is unknown or the reply exceeds the MTU. An acknowledgement or an ARP
   request needs no slot. The stack builds it from the connection's or
   neighbor's state when the device has room.
+- **An interface drops its queued replies when its addresses or routes
+  change.** A reply may use an old source address or gateway. When an
+  address first becomes local, every interface drops its queue because
+  any of them could have used that address as a destination or gateway.
+  Few replies wait at any time and a lost one is asked for again, so the
+  stack does not check which are still good. Reapplying the same
+  configuration leaves the queues intact.
 - **Replies do not hold back the rest.** What the stack builds from its state,
   such as an ARP request or the data of a socket, gets a turn after a few
   replies at most, even if new ones keep arriving. ARP requests leave in the

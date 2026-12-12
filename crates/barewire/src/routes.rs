@@ -49,6 +49,17 @@ pub(crate) struct InterfaceRoutes<'a> {
     interface: InterfaceId,
 }
 
+/// What changed when an address was added to an interface
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AddressChange {
+    /// The interface already had this address and prefix
+    Unchanged,
+    /// The interface gained a shared address or changed its prefix
+    InterfaceOnly,
+    /// No interface had this address
+    BecameLocal,
+}
+
 /// A prefix, such as `10.77.0.0/24`: its length, 24, and the bits of its
 /// network, 10.77.0.0 as a number
 type Prefix = (u8, u32);
@@ -79,7 +90,7 @@ impl PrefixEntry {
 }
 
 /// Where an explicit route sends packets
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Explicit {
     /// Directly on the link, from the oldest of the interface's addresses
     OnLink,
@@ -206,13 +217,17 @@ impl Routes {
         self.owners.contains_key(&ip)
     }
 
-    /// Adds an address to an interface, or changes its prefix if the interface
-    /// already has it
-    pub(crate) fn add_address(&mut self, interface: InterfaceId, ip: Ipv4Addr, prefix_len: u8) -> Result<(), Error> {
+    /// Adds an address to an interface or changes its prefix
+    pub(crate) fn add_address(
+        &mut self,
+        interface: InterfaceId,
+        ip: Ipv4Addr,
+        prefix_len: u8,
+    ) -> Result<AddressChange, Error> {
         let new = Address::new(ip, prefix_len)?;
         let addresses = &mut self.addresses[interface.0];
         if addresses.contains(&new) {
-            return Ok(());
+            return Ok(AddressChange::Unchanged);
         }
         addresses.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
         // the address itself, and the first and the last of its network
@@ -222,12 +237,17 @@ impl Routes {
             self.reserve_prefix(interface, new.network())?; // the last, as it adds the prefix
         }
 
+        let change = if self.is_local(ip) {
+            AddressChange::InterfaceOnly
+        } else {
+            AddressChange::BecameLocal
+        };
         self.remove_address(interface, ip); // it had another prefix
         self.addresses[interface.0].push(new);
         self.change_ip((interface, ip), |entry| entry.own = true);
         change_entry(&mut self.owners, ip, |owners| *owners += 1, |owners| *owners == 0);
         if prefix_len == 32 {
-            return Ok(()); // a network with only the address itself
+            return Ok(change); // a network with only the address itself
         }
         let network = new.network();
         let mut is_new_network = false;
@@ -240,14 +260,14 @@ impl Routes {
         if is_new_network {
             self.change_ends(interface, network, |entry| entry.reserved_by += 1);
         }
-        Ok(())
+        Ok(change)
     }
 
-    /// Removes an address from an interface, if it has it
-    pub(crate) fn remove_address(&mut self, interface: InterfaceId, ip: Ipv4Addr) {
+    /// Removes an address and returns whether the interface had it
+    pub(crate) fn remove_address(&mut self, interface: InterfaceId, ip: Ipv4Addr) -> bool {
         let addresses = &mut self.addresses[interface.0];
         let Some(index) = addresses.iter().position(|address| address.ip == ip) else {
-            return;
+            return false;
         };
         let address = addresses.remove(index);
         let network = address.network();
@@ -259,7 +279,7 @@ impl Routes {
         self.change_ip((interface, ip), |entry| entry.own = false);
         change_entry(&mut self.owners, ip, |owners| *owners -= 1, |owners| *owners == 0);
         if address.prefix_len == 32 {
-            return;
+            return true;
         }
         self.change_prefix(interface, network, |entry| {
             if entry.connected == Some(ip) {
@@ -269,34 +289,40 @@ impl Routes {
         if next_source.is_none() {
             self.change_ends(interface, network, |entry| entry.reserved_by -= 1);
         }
+        true
     }
 
-    /// Adds an explicit route to an interface, or replaces the one it has for
-    /// that prefix
+    /// Sets the explicit route for this prefix and returns whether it changed
     pub(crate) fn add_route(
         &mut self,
         interface: InterfaceId,
         network: Ipv4Addr,
         prefix_len: u8,
         gateway: Option<Ipv4Addr>,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         let prefix = route_prefix(network, prefix_len)?;
         let explicit = gateway.map_or(Explicit::OnLink, Explicit::Gateway);
         self.reserve_prefix(interface, prefix)?;
-        self.change_prefix(interface, prefix, |entry| entry.explicit = Some(explicit));
-        Ok(())
+        let mut changed = false;
+        self.change_prefix(interface, prefix, |entry| {
+            changed = entry.explicit.replace(explicit) != Some(explicit);
+        });
+        Ok(changed)
     }
 
-    /// Removes an explicit route from an interface, if it has it
+    /// Removes an explicit route and returns whether the interface had it
     pub(crate) fn remove_route(
         &mut self,
         interface: InterfaceId,
         network: Ipv4Addr,
         prefix_len: u8,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         let prefix = route_prefix(network, prefix_len)?;
-        self.change_prefix(interface, prefix, |entry| entry.explicit = None);
-        Ok(())
+        let mut removed = false;
+        self.change_prefix(interface, prefix, |entry| {
+            removed = entry.explicit.take().is_some();
+        });
+        Ok(removed)
     }
 
     /// Changes an entry in `ips`, removing it once it is neither own nor

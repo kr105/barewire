@@ -44,6 +44,13 @@ impl Replies {
         self.waiting.back_mut().map(Vec::as_mut_slice)
     }
 
+    /// Frees the slots of the replies that wait, and returns how many there were
+    pub(crate) fn clear(&mut self) -> usize {
+        let dropped = self.waiting.len();
+        self.free.extend(self.waiting.drain(..));
+        dropped
+    }
+
     /// Returns `true` if at least one slot is free
     pub(crate) fn has_free(&self) -> bool {
         !self.free.is_empty()

@@ -39,7 +39,7 @@ pub struct Drops {
     pub no_reply_slot: u64,
     /// Not sent, because the frame did not fit the buffer to write it in
     pub buffer_too_short: u64,
-    /// Not sent, because the interface was configured again while the reply waited
+    /// Queued replies dropped after a change of interface configuration, address or route
     pub reconfigured: u64,
 }
 

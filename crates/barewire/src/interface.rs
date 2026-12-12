@@ -81,6 +81,9 @@ impl Interface {
     /// Changes the configuration, drops the replies that wait, and forgets the
     /// neighbors that no longer fit
     pub(crate) fn configure(&mut self, config: InterfaceConfig) -> Result<(), Error> {
+        if self.config == config {
+            return Ok(());
+        }
         config.validate()?;
         let replies = config.reserve_replies()?;
         self.counters.drops.reconfigured += self.replies.waiting() as u64;
@@ -96,14 +99,23 @@ impl Interface {
         &self.counters
     }
 
-    /// Forgets a neighbor, if it knows it
-    pub(crate) fn forget_neighbor(&mut self, ip: Ipv4Addr) {
+    /// Forgets a neighbor whose address is now the stack's, and drops the
+    /// replies that wait
+    pub(crate) fn address_became_local(&mut self, ip: Ipv4Addr) {
         self.neighbors.forget(ip);
+        self.drop_replies();
     }
 
-    /// Forgets every neighbor that is no longer reached directly on the link
-    pub(crate) fn forget_unreachable_neighbors(&mut self, routes: InterfaceRoutes<'_>) {
+    /// Forgets the neighbors that are no longer on the link, and drops the
+    /// replies that wait
+    pub(crate) fn routes_changed(&mut self, routes: InterfaceRoutes<'_>) {
         self.neighbors.retain(|ip| routes.is_neighbor(ip));
+        self.drop_replies();
+    }
+
+    /// Drops the replies that wait, written for addresses and routes that changed
+    fn drop_replies(&mut self) {
+        self.counters.drops.reconfigured += self.replies.clear() as u64;
     }
 
     /// Handles a frame that arrived, and returns the IPv4 packet that it
