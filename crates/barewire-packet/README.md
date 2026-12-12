@@ -1,6 +1,6 @@
 # barewire-packet
 
-Zero-copy parsing and emission of Ethernet, ARP, IPv4 and ICMP packets
+Zero-copy parsing and emission of Ethernet, ARP, IPv4, ICMP and UDP packets
 
 ```rust
 use barewire_packet::MacAddress;
@@ -50,6 +50,41 @@ fn main() -> Result<(), barewire_packet::Error> {
     let frame = Frame::new(&buf[..])?;
     let request = arp::Packet::new(frame.payload())?;
     println!("{request}"); // who-has 192.168.1.1 tell 192.168.1.10
+    Ok(())
+}
+```
+
+UDP includes the IP addresses in its checksum. Set the ports and payload
+before computing it. When reading, a zero checksum field on IPv4 gives
+`udp::ChecksumStatus::Omitted`.
+
+```rust
+use core::net::Ipv4Addr;
+use barewire_packet::{IpProtocol, ipv4, udp};
+
+fn main() -> Result<(), barewire_packet::Error> {
+    const DATA: &[u8] = b"hello";
+    let source = Ipv4Addr::new(192, 0, 2, 1);
+    let destination = Ipv4Addr::new(198, 51, 100, 2);
+    let mut bytes = [0; ipv4::MIN_HEADER_LEN + udp::HEADER_LEN + DATA.len()];
+    let mut ip = ipv4::Packet::init(&mut bytes[..])?;
+    ip.set_source(source);
+    ip.set_destination(destination);
+    ip.set_ttl(64);
+    ip.set_protocol(IpProtocol::UDP);
+    ip.fill_checksum();
+
+    let mut datagram = udp::Datagram::init(ip.payload_mut())?;
+    datagram.set_source_port(49152);
+    datagram.set_destination_port(8080);
+    datagram.payload_mut().copy_from_slice(DATA);
+    datagram.fill_ipv4_checksum(source, destination);
+
+    let ip = ipv4::Packet::new(&bytes[..])?;
+    let datagram = udp::Datagram::new(ip.payload())?;
+    let status = datagram.verify_ipv4_checksum(ip.source(), ip.destination());
+    assert_eq!(status, udp::ChecksumStatus::Valid);
+    assert_eq!(datagram.payload(), DATA);
     Ok(())
 }
 ```

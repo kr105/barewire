@@ -11,6 +11,7 @@ mod checksum;
 pub mod ethernet;
 pub mod icmpv4;
 pub mod ipv4;
+pub mod udp;
 
 /// Errors returned when a buffer cannot be viewed as a packet
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
