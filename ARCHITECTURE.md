@@ -245,7 +245,8 @@ the lock is never held while waiting.
   every queue, each socket on its own, so a slow one cannot take from the
   rest, and the buffers of all the sockets together. Past a limit the stack
   refuses or drops, as early as it can.
-- **Every drop is counted.**
+- **Every drop is counted**, by reason, so a pending ARP request, a full
+  table and a lack of memory can be told apart.
 - **Running out of memory is an error, not an abort.** A reservation that
   fails is handled as a limit reached: the operation is refused, or the
   frame dropped, and counted. The caller is told that the connection could

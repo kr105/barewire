@@ -19,6 +19,13 @@ const ASK_INTERVAL: Duration = Duration::from_secs(1);
 /// asks 3 times, whether it knew the neighbor or not.
 const MAX_ASKS: u8 = 3;
 
+/// Why a neighbor could not be added to the table
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InsertError {
+    Full,
+    OutOfMemory,
+}
+
 /// The neighbors that an interface knows, and the ones it asks for
 pub(crate) struct Neighbors {
     table: Table,
@@ -99,24 +106,24 @@ impl Neighbors {
         }
     }
 
-    /// Returns the MAC address of a neighbor, if it is known
+    /// Returns the MAC address, or `Ok(None)` while ARP resolution is pending
     ///
-    /// If it is unknown, or its MAC address is due to be confirmed, asks for it
-    /// with ARP.
-    pub(crate) fn find(&mut self, now: Duration, ip: Ipv4Addr) -> Option<MacAddress> {
+    /// A known MAC stays usable during reconfirmation. An error means the
+    /// table could not start a lookup for a new neighbor
+    pub(crate) fn find(&mut self, now: Duration, ip: Ipv4Addr) -> Result<Option<MacAddress>, InsertError> {
         let Some(neighbor) = self.table.get(&ip) else {
-            if self.insert(now, ip, None) {
-                self.ask(now, ip);
-            }
-            return None;
+            self.insert(now, ip, None)?;
+            return Ok(None);
         };
-        let (mac, at) = neighbor.known?;
+        let Some((mac, at)) = neighbor.known else {
+            return Ok(None);
+        };
         let should_ask = self.is_old(at, now) && neighbor.asked.is_none();
         self.passive.remove(&mut self.table, ip); // now in use
         if should_ask {
             self.ask(now, ip);
         }
-        Some(mac)
+        Ok(Some(mac))
     }
 
     /// Marks a neighbor as confirmed now, with the MAC address it sent
@@ -137,13 +144,13 @@ impl Neighbors {
         true
     }
 
-    /// Adds a neighbor that is not in the table, if there is room
+    /// Learns a new neighbor from an ARP request
     ///
     /// With the table full, only an old neighbor with no pending request
     /// makes room. This keeps a flood of ARP requests from pushing out
     /// active neighbors or interrupting a lookup
-    pub(crate) fn add(&mut self, now: Duration, ip: Ipv4Addr, mac: MacAddress) {
-        self.insert(now, ip, Some((mac, now)));
+    pub(crate) fn learn(&mut self, now: Duration, ip: Ipv4Addr, mac: MacAddress) -> Result<(), InsertError> {
+        self.insert(now, ip, Some(mac))
     }
 
     /// Forgets a neighbor
@@ -244,45 +251,45 @@ impl Neighbors {
         queue.remove(&mut self.table, ip);
     }
 
-    /// Inserts a neighbor in the table, forgetting another if it is full
+    /// Inserts a neighbor and starts a lookup if its MAC is unknown
     ///
-    /// Only an old neighbor makes room, or a passive one for a neighbor that the
-    /// stack asks for: fresh ones in use would push each other out, flooding with
-    /// ARP (RFC 1122, section 2.3.2.1). Returns `false` if it does not fit, or
-    /// there is not enough memory.
-    fn insert(&mut self, now: Duration, ip: Ipv4Addr, known: Option<(MacAddress, Duration)>) -> bool {
-        if self.max == 0 {
-            return false;
-        }
+    /// An old neighbor with no pending request can make room. A lookup can
+    /// also replace a passive neighbor. Keeping fresh neighbors in use avoids
+    /// repeated ARP requests (RFC 1122, section 2.3.2.1)
+    ///
+    /// A failed insertion leaves all entries intact
+    fn insert(&mut self, now: Duration, ip: Ipv4Addr, mac: Option<MacAddress>) -> Result<(), InsertError> {
         let full = self.table.len() >= self.max;
         let to_forget = if !full {
             None
-        } else if known.is_some() {
+        } else if mac.is_some() {
             self.old_neighbor(now)
         } else {
             self.old_neighbor(now).or(self.passive.first)
         };
-        if (full && to_forget.is_none()) || self.table.try_reserve(1).is_err() {
-            return false;
+        if full && to_forget.is_none() {
+            return Err(InsertError::Full);
         }
+        self.table.try_reserve(1).map_err(|_| InsertError::OutOfMemory)?;
         if let Some(other) = to_forget {
             self.forget(other);
         }
         let neighbor = Neighbor {
-            known,
+            known: mac.map(|mac| (mac, now)),
             asked: None,
             unconfirmed_links: None,
             passive_links: None,
             queue_links: None,
         };
         self.table.insert(ip, neighbor);
-        if known.is_some() {
+        if mac.is_some() {
             self.passive.put_last(&mut self.table, ip);
             self.candidates.put_last(&mut self.table, ip);
         } else {
             self.unconfirmed.put_last(&mut self.table, ip);
+            self.ask(now, ip);
         }
-        true
+        Ok(())
     }
 }
 

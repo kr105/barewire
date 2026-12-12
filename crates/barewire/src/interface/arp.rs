@@ -12,11 +12,11 @@ use crate::counters::{BufferTooShort, DropReason};
 use crate::routes::InterfaceRoutes;
 
 impl Interface {
-    /// Learns the MAC address of who sent an ARP packet, and answers it if it
-    /// asks for one of the interface's addresses, as in Packet Reception (RFC 826)
+    /// Updates the sender's MAC address and answers requests for this interface
+    /// as in Packet Reception (RFC 826). A failed attempt to learn the sender
+    /// still allows a reply using the MAC in the request
     ///
-    /// A reply from a neighbor that is not in the table was not asked for, and
-    /// is dropped.
+    /// A reply from a neighbor outside the table is dropped as unsolicited
     pub(super) fn handle_arp(
         &mut self,
         now: Duration,
@@ -37,7 +37,11 @@ impl Interface {
         }
 
         let is_neighbor = routes.is_neighbor(sender_ip);
-        let is_known = is_neighbor && self.neighbors.confirm(now, sender_ip, sender_mac);
+        let is_known = if is_neighbor {
+            self.neighbors.confirm(now, sender_ip, sender_mac)
+        } else {
+            false
+        };
         let target_ip = packet.target_ip();
         if !routes.is_own(target_ip) {
             return if is_known { Ok(()) } else { Err(DropReason::NotForUs) };
@@ -52,7 +56,10 @@ impl Interface {
             };
         }
         if is_neighbor && !is_known {
-            self.neighbors.add(now, sender_ip, sender_mac);
+            let result = self.neighbors.learn(now, sender_ip, sender_mac);
+            if result.is_err() {
+                self.counters.not_learned += 1;
+            }
         }
 
         let sender = (self.config.mac, target_ip);

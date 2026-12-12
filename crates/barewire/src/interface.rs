@@ -32,6 +32,8 @@ pub struct InterfaceConfig {
     /// Each takes the memory of the longest frame, whatever its length.
     pub reply_slots: usize,
     /// How many neighbors it remembers at most
+    ///
+    /// Zero disables neighbor resolution. The interface can still answer ARP requests
     pub max_neighbors: usize,
     /// How long it uses a neighbor without confirming its MAC address again
     ///
@@ -242,17 +244,17 @@ impl Interface {
     /// Adds an IPv4 reply of `len` bytes for `next_hop` to the ones that wait,
     /// and returns it, to be written
     ///
-    /// Adds nothing if the reply is longer than the MTU, or has no slot to wait
-    /// in, or if the MAC address of `next_hop` is not known yet: then it is
-    /// asked for with ARP.
+    /// Checks the MTU and reply slots first, so that no neighbor is asked for in
+    /// vain. Returns [`DropReason::UnknownNeighbor`] only while ARP resolution is
+    /// pending
     pub(crate) fn add_ipv4_reply(
         &mut self,
         now: Duration,
         next_hop: Ipv4Addr,
         len: usize,
     ) -> Result<&mut [u8], DropReason> {
-        self.check_reply(len)?; // first, so that no neighbor is asked for in vain
-        let destination = self.neighbors.find(now, next_hop).ok_or(DropReason::UnknownNeighbor)?;
+        self.check_reply(len)?;
+        let destination = self.neighbors.find(now, next_hop)?.ok_or(DropReason::UnknownNeighbor)?;
         self.add_reply(destination, EtherType::IPV4, len)
     }
 }

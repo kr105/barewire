@@ -485,8 +485,8 @@ mod tests {
         assert_eq!(counted.drops, drops, "case {case}");
         let counters = Counters {
             received: 1,
-            sent: 0,
             drops,
+            ..Counters::default()
         };
         assert_eq!(stack.counters(interface), Ok(&counters), "case {case}");
     }
@@ -723,6 +723,7 @@ mod tests {
                 not_for_us: 1,
                 ..Drops::default()
             },
+            ..Counters::default()
         };
         assert_eq!(stack.counters(interface), Ok(&counters));
     }
@@ -840,18 +841,50 @@ mod tests {
     #[test]
     fn asks_for_a_neighbor_it_does_not_know() {
         let (mut stack, interface) = new_stack(CONFIG);
-        receive(&mut stack, interface, &ECHO_REQUEST);
+        let pending = Received::Dropped(DropReason::UnknownNeighbor);
+        assert_eq!(receive(&mut stack, interface, &ECHO_REQUEST), pending);
+        assert_eq!(stack.next_deadline(), Some(Duration::ZERO));
         assert_eq!(transmit(&mut stack, interface).unwrap(), ASK);
+        assert_eq!(receive(&mut stack, interface, &ECHO_REQUEST), pending);
+        assert_eq!(stack.next_deadline(), Some(SECOND));
         assert_eq!(transmit(&mut stack, interface), None);
         let counters = stack.counters(interface).unwrap();
         assert_eq!(counters.sent, 1);
-        assert_eq!(counters.drops.unknown_neighbor, 1);
+        assert_eq!(counters.drops.unknown_neighbor, 2);
 
         let answer = arp(Operation::REPLY, PEER_MAC, PEER_IP, IP);
         assert_eq!(receive(&mut stack, interface, &answer), Received::Handled);
         assert_eq!(stack.next_deadline(), None); // nobody is left to ask for
         receive(&mut stack, interface, &ECHO_REQUEST);
         assert_eq!(transmit(&mut stack, interface).unwrap(), ECHO_REPLY);
+    }
+
+    #[test]
+    fn a_zero_neighbor_limit_still_allows_arp_replies() {
+        let (mut stack, id) = new_stack(InterfaceConfig {
+            max_neighbors: 0,
+            ..CONFIG
+        });
+        assert_eq!(receive(&mut stack, id, &ARP_REQUEST), Received::Handled);
+        assert_eq!(transmit(&mut stack, id).unwrap(), ARP_REPLY);
+        let counters = stack.counters(id).unwrap();
+        assert_eq!(counters.drops, Drops::default());
+        assert_eq!(counters.not_learned, 1);
+
+        let received = receive(&mut stack, id, &ECHO_REQUEST);
+        assert_eq!(received, Received::Dropped(DropReason::NeighborTableFull));
+        assert_eq!(stack.next_deadline(), None);
+        assert_eq!(transmit(&mut stack, id), None);
+        let expected = Counters {
+            received: 2,
+            sent: 1,
+            drops: Drops {
+                neighbor_table_full: 1,
+                ..Drops::default()
+            },
+            not_learned: 1,
+        };
+        assert_eq!(stack.counters(id), Ok(&expected));
     }
 
     #[test]
@@ -1051,7 +1084,12 @@ mod tests {
         receive_at(now, &mut stack, id, &request);
         assert_eq!(transmit_at(now, &mut stack, id).unwrap()[..6], mac.0);
         assert_eq!(stack.next_deadline(), Some(now + SECOND));
-        receive_at(now, &mut stack, id, &ping_from(other));
+        let received = receive_at(now, &mut stack, id, &ping_from(other));
+        assert_eq!(received, Received::Dropped(DropReason::NeighborTableFull));
+        let counters = stack.counters(id).unwrap();
+        assert_eq!(counters.not_learned, 1);
+        assert_eq!(counters.drops.neighbor_table_full, 1);
+        assert_eq!(counters.drops.unknown_neighbor, 0);
         assert_eq!(transmit_at(now, &mut stack, id), None);
         receive_at(now, &mut stack, id, &ECHO_REQUEST);
         assert_eq!(transmit_at(now, &mut stack, id).unwrap(), ECHO_REPLY);

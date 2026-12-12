@@ -2,6 +2,8 @@
 
 use barewire_packet as packet;
 
+use crate::neighbors::InsertError;
+
 /// What an interface has counted since it was added
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Counters {
@@ -11,6 +13,9 @@ pub struct Counters {
     pub sent: u64,
     /// Frames that were dropped
     pub drops: Drops,
+    /// Times an ARP request came from a new neighbor that could not be added to
+    /// the table, which does not prevent the answer
+    pub not_learned: u64,
 }
 
 /// The frames that an interface dropped, by reason
@@ -30,8 +35,12 @@ pub struct Drops {
     pub unsolicited: u64,
     /// Not answered, because no route reaches the destination
     pub no_route: u64,
-    /// Not answered, because the MAC address to reply to was not known
+    /// Not answered, because ARP resolution for the next hop started or was already pending
     pub unknown_neighbor: u64,
+    /// Not answered, because the neighbor table had no room to start ARP resolution
+    pub neighbor_table_full: u64,
+    /// Not answered, because the neighbor table could not reserve memory for ARP resolution
+    pub out_of_memory: u64,
     /// Not answered, because the reply is longer than the MTU, or than IPv4
     /// allows
     pub reply_too_long: u64,
@@ -55,6 +64,8 @@ pub enum DropReason {
     Unsolicited,
     NoRoute,
     UnknownNeighbor,
+    NeighborTableFull,
+    OutOfMemory,
     ReplyTooLong,
     NoReplySlot,
 }
@@ -63,6 +74,16 @@ pub enum DropReason {
 impl From<packet::Error> for DropReason {
     fn from(_: packet::Error) -> Self {
         Self::Malformed
+    }
+}
+
+/// A reply needs a table entry to resolve its next hop
+impl From<InsertError> for DropReason {
+    fn from(error: InsertError) -> Self {
+        match error {
+            InsertError::Full => Self::NeighborTableFull,
+            InsertError::OutOfMemory => Self::OutOfMemory,
+        }
     }
 }
 
@@ -90,6 +111,8 @@ impl Counters {
             DropReason::Unsolicited => &mut drops.unsolicited,
             DropReason::NoRoute => &mut drops.no_route,
             DropReason::UnknownNeighbor => &mut drops.unknown_neighbor,
+            DropReason::NeighborTableFull => &mut drops.neighbor_table_full,
+            DropReason::OutOfMemory => &mut drops.out_of_memory,
             DropReason::ReplyTooLong => &mut drops.reply_too_long,
             DropReason::NoReplySlot => &mut drops.no_reply_slot,
         };
