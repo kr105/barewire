@@ -532,7 +532,7 @@ mod tests {
         }
 
         #[rustfmt::skip]
-        let packet_cases: [(Edit<Drops>, PacketEdit); 14] = [
+        let packet_cases: [(Edit<Drops>, PacketEdit); 15] = [
             (|drops| drops.not_for_us = 1, |packet| packet.set_destination(Ipv4Addr::new(10, 77, 0, 255))),
             (|drops| drops.bad_source = 1, |packet| packet.set_source(Ipv4Addr::UNSPECIFIED)),
             (|drops| drops.bad_source = 1, |packet| packet.set_source(Ipv4Addr::new(0, 0, 0, 1))),
@@ -546,6 +546,11 @@ mod tests {
             (|drops| drops.unsupported = 1, |packet| packet.set_more_fragments(true)),
             (|drops| drops.unsupported = 1, |packet| packet.set_fragment_offset(8)),
             (|drops| drops.unsupported = 1, |packet| packet.set_protocol(IpProtocol::UDP)),
+            (|drops| drops.malformed = 1, |packet| {
+                let mut message = icmpv4::Message::new(packet.payload_mut()).unwrap();
+                message.set_code(1);
+                message.fill_checksum();
+            }),
             (|drops| drops.unsupported = 1, |packet| {
                 // two stacks answering each other's replies would never stop
                 let mut message = icmpv4::Message::new(packet.payload_mut()).unwrap();

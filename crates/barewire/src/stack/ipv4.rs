@@ -52,6 +52,10 @@ impl Stack {
         if request.message_type() != MessageType::ECHO_REQUEST {
             return Err(DropReason::Unsupported);
         }
+        // Echo requests and replies use code 0 (RFC 792, page 14)
+        if request.code() != 0 {
+            return Err(DropReason::Malformed);
+        }
 
         // from the address that the request was for (RFC 1122, section 3.2.2.6)
         let (source, destination) = (packet.destination(), packet.source());
