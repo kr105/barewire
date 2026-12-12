@@ -1032,6 +1032,80 @@ mod tests {
     }
 
     #[test]
+    fn a_full_table_keeps_a_neighbor_awaiting_reconfirmation() {
+        let (mut stack, id) = stack_with_peer(InterfaceConfig {
+            max_neighbors: 1,
+            ..CONFIG
+        });
+        let now = CONFIG.confirm_neighbors_after;
+        let mut unicast = ASK;
+        unicast[..6].copy_from_slice(&PEER_MAC.0);
+        receive_at(now, &mut stack, id, &ECHO_REQUEST);
+        assert_eq!(transmit_at(now, &mut stack, id).unwrap(), ECHO_REPLY);
+        assert_eq!(transmit_at(now, &mut stack, id).unwrap(), unicast);
+
+        // Answer another host without losing the peer's MAC or its retry
+        let other = Ipv4Addr::new(10, 77, 0, 3);
+        let mac = MacAddress([2, 0, 0, 0, 0, 3]);
+        let request = arp(Operation::REQUEST, mac, other, IP);
+        receive_at(now, &mut stack, id, &request);
+        assert_eq!(transmit_at(now, &mut stack, id).unwrap()[..6], mac.0);
+        assert_eq!(stack.next_deadline(), Some(now + SECOND));
+        receive_at(now, &mut stack, id, &ping_from(other));
+        assert_eq!(transmit_at(now, &mut stack, id), None);
+        receive_at(now, &mut stack, id, &ECHO_REQUEST);
+        assert_eq!(transmit_at(now, &mut stack, id).unwrap(), ECHO_REPLY);
+        assert_eq!(transmit_at(now, &mut stack, id), None);
+        assert_eq!(transmit_at(now + SECOND, &mut stack, id).unwrap(), unicast);
+
+        stack.remove_address(id, IP).unwrap();
+        assert_eq!(stack.next_deadline(), None);
+    }
+
+    #[test]
+    fn a_pending_reconfirmation_leaves_other_old_neighbors_replaceable() {
+        let (mut stack, id) = stack_with_peer(InterfaceConfig {
+            max_neighbors: 2,
+            ..CONFIG
+        });
+        let old = Ipv4Addr::new(10, 77, 0, 3);
+        let mac = MacAddress([2, 0, 0, 0, 0, 3]);
+        receive(&mut stack, id, &arp(Operation::REQUEST, mac, old, IP));
+        transmit(&mut stack, id).unwrap();
+
+        // Both entries are old, but the peer's first request is already queued
+        let now = CONFIG.confirm_neighbors_after;
+        receive_at(now, &mut stack, id, &ECHO_REQUEST);
+        let new = Ipv4Addr::new(10, 77, 0, 4);
+        let request = arp(Operation::REQUEST, MacAddress([2, 0, 0, 0, 0, 4]), new, IP);
+        receive_at(now, &mut stack, id, &request);
+        assert_eq!(receive_at(now, &mut stack, id, &ping_from(new)), Received::Handled);
+        let late = arp(Operation::REPLY, mac, old, IP);
+        let received = receive_at(now, &mut stack, id, &late);
+        assert_eq!(received, Received::Dropped(DropReason::Unsolicited));
+    }
+
+    #[test]
+    fn shrinking_the_table_forgets_unused_neighbors_before_reconfirmations() {
+        let (mut stack, id) = stack_with_peer(CONFIG);
+        let now = CONFIG.confirm_neighbors_after;
+        let other = Ipv4Addr::new(10, 77, 0, 3);
+        let request = arp(Operation::REQUEST, MacAddress([2, 0, 0, 0, 0, 3]), other, IP);
+        receive_at(now, &mut stack, id, &request);
+        receive_at(now, &mut stack, id, &ECHO_REQUEST);
+
+        let limit = |max_neighbors| InterfaceConfig {
+            max_neighbors,
+            ..CONFIG
+        };
+        stack.configure_interface(id, limit(1)).unwrap();
+        assert_eq!(stack.next_deadline(), Some(now));
+        assert_eq!(transmit_at(now, &mut stack, id).unwrap()[..6], PEER_MAC.0);
+        stack.configure_interface(id, limit(0)).unwrap();
+        assert_eq!(stack.next_deadline(), None);
+    }
+
+    #[test]
     fn confirms_neighbors_as_often_as_configured() {
         for (configured, actual_ms) in [
             (SECOND * 60, 60_000),

@@ -24,11 +24,11 @@ pub(crate) struct Neighbors {
     table: Table,
     /// The neighbors that were never confirmed, oldest first
     unconfirmed: List,
-    /// The confirmed neighbors, the one confirmed the longest ago first
-    confirmed: List,
     /// The confirmed neighbors learned from an ARP request and not used yet,
     /// oldest first
     passive: List,
+    /// Confirmed neighbors with no pending request, oldest confirmation first
+    candidates: List,
     /// First requests, in the order the stack needed them
     asks: List,
     /// Retries and expirations, in the order the last requests went out
@@ -51,12 +51,17 @@ struct Neighbor {
     asked: Option<(u8, Duration)>,
     /// Its links in `unconfirmed`, where it is until it is confirmed
     unconfirmed_links: Option<Links>,
-    /// Its links in `confirmed`, where it is once it is confirmed
-    confirmed_links: Option<Links>,
     /// Its links in `passive`, where it stays until the stack uses it
     passive_links: Option<Links>,
-    /// Its links in `asks` before the first attempt, then in `retries`
-    ask_links: Option<Links>,
+    /// Its links in exactly one of `candidates`, `asks` and `retries`
+    queue_links: Option<Links>,
+}
+
+impl Neighbor {
+    /// Returns the next neighbor in the same queue, if any
+    fn next_in_queue(&self) -> Option<Ipv4Addr> {
+        self.queue_links.as_ref()?.next
+    }
 }
 
 impl Neighbors {
@@ -65,10 +70,10 @@ impl Neighbors {
         Self {
             table: HashMap::with_hasher(seed),
             unconfirmed: List::new(|neighbor| &mut neighbor.unconfirmed_links),
-            confirmed: List::new(|neighbor| &mut neighbor.confirmed_links),
             passive: List::new(|neighbor| &mut neighbor.passive_links),
-            asks: List::new(|neighbor| &mut neighbor.ask_links),
-            retries: List::new(|neighbor| &mut neighbor.ask_links),
+            candidates: List::new(|neighbor| &mut neighbor.queue_links),
+            asks: List::new(|neighbor| &mut neighbor.queue_links),
+            retries: List::new(|neighbor| &mut neighbor.queue_links),
             max,
             confirm_after,
         }
@@ -79,7 +84,15 @@ impl Neighbors {
         self.max = max;
         self.confirm_after = confirm_after;
         while self.table.len() > max {
-            let Some(ip) = self.unconfirmed.first.or(self.passive.first).or(self.confirmed.first) else {
+            // the ones being reconfirmed go last
+            let lists = [
+                &self.unconfirmed,
+                &self.passive,
+                &self.candidates,
+                &self.retries,
+                &self.asks,
+            ];
+            let Some(ip) = lists.iter().find_map(|list| list.first) else {
                 break;
             };
             self.forget(ip);
@@ -115,20 +128,20 @@ impl Neighbors {
         };
         let is_passive = neighbor.passive_links.is_some();
         neighbor.known = Some((mac, now));
-        self.stop_asking(ip);
+        self.remove_from_queue(ip);
         self.unconfirmed.remove(&mut self.table, ip);
         if is_passive {
             self.passive.put_last(&mut self.table, ip);
         }
-        self.confirmed.put_last(&mut self.table, ip);
+        self.candidates.put_last(&mut self.table, ip);
         true
     }
 
     /// Adds a neighbor that is not in the table, if there is room
     ///
-    /// With the table full, only a neighbor that has to be confirmed again
-    /// makes room. Otherwise, a flood of ARP requests could push active
-    /// neighbors or pending requests out.
+    /// With the table full, only an old neighbor with no pending request
+    /// makes room. This keeps a flood of ARP requests from pushing out
+    /// active neighbors or interrupting a lookup
     pub(crate) fn add(&mut self, now: Duration, ip: Ipv4Addr, mac: MacAddress) {
         self.insert(now, ip, Some((mac, now)));
     }
@@ -136,26 +149,21 @@ impl Neighbors {
     /// Forgets a neighbor
     pub(crate) fn forget(&mut self, ip: Ipv4Addr) {
         self.unconfirmed.remove(&mut self.table, ip);
-        self.confirmed.remove(&mut self.table, ip);
         self.passive.remove(&mut self.table, ip);
-        self.stop_asking(ip);
+        self.remove_from_queue(ip);
         self.table.remove(&ip);
     }
 
     /// Forgets every neighbor for which `keep` returns `false`
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(Ipv4Addr) -> bool) {
-        let mut next = self.unconfirmed.first;
-        while let Some(ip) = next {
-            next = self.unconfirmed.next(&mut self.table, ip);
-            if !keep(ip) {
-                self.forget(ip);
-            }
-        }
-        let mut next = self.confirmed.first;
-        while let Some(ip) = next {
-            next = self.confirmed.next(&mut self.table, ip);
-            if !keep(ip) {
-                self.forget(ip);
+        // Every neighbor is in exactly one of these queues
+        for first in [self.candidates.first, self.asks.first, self.retries.first] {
+            let mut next = first;
+            while let Some(ip) = next {
+                next = self.table.get(&ip).and_then(Neighbor::next_in_queue);
+                if !keep(ip) {
+                    self.forget(ip);
+                }
             }
         }
     }
@@ -201,10 +209,9 @@ impl Neighbors {
             .min_by_key(|&(_, at)| at)
     }
 
-    /// Returns the neighbor confirmed the longest ago, if it has to be confirmed
-    /// again
+    /// Returns the first candidate if its confirmation is old enough to replace it
     fn old_neighbor(&self, now: Duration) -> Option<Ipv4Addr> {
-        let ip = self.confirmed.first?;
+        let ip = self.candidates.first?;
         let (_, at) = self.table.get(&ip)?.known?;
         if self.is_old(at, now) { Some(ip) } else { None }
     }
@@ -219,16 +226,22 @@ impl Neighbors {
     fn ask(&mut self, now: Duration, ip: Ipv4Addr) {
         if let Some(neighbor) = self.table.get_mut(&ip) {
             neighbor.asked = Some((0, now));
+            self.candidates.remove(&mut self.table, ip);
             self.asks.put_last(&mut self.table, ip);
         }
     }
 
-    /// The two lists share links, so unlink only from the one that holds `ip`
-    fn stop_asking(&mut self, ip: Ipv4Addr) {
-        if let Some((times, _)) = self.table.get_mut(&ip).and_then(|neighbor| neighbor.asked.take()) {
-            let list = if times == 0 { &mut self.asks } else { &mut self.retries };
-            list.remove(&mut self.table, ip);
-        }
+    /// The three queues share links, so unlink only from the one that holds `ip`
+    fn remove_from_queue(&mut self, ip: Ipv4Addr) {
+        let Some(neighbor) = self.table.get_mut(&ip) else {
+            return;
+        };
+        let queue = match neighbor.asked.take() {
+            None => &mut self.candidates,
+            Some((0, _)) => &mut self.asks,
+            Some(_) => &mut self.retries,
+        };
+        queue.remove(&mut self.table, ip);
     }
 
     /// Inserts a neighbor in the table, forgetting another if it is full
@@ -259,14 +272,13 @@ impl Neighbors {
             known,
             asked: None,
             unconfirmed_links: None,
-            confirmed_links: None,
             passive_links: None,
-            ask_links: None,
+            queue_links: None,
         };
         self.table.insert(ip, neighbor);
         if known.is_some() {
-            self.confirmed.put_last(&mut self.table, ip);
             self.passive.put_last(&mut self.table, ip);
+            self.candidates.put_last(&mut self.table, ip);
         } else {
             self.unconfirmed.put_last(&mut self.table, ip);
         }
@@ -282,7 +294,7 @@ impl Neighbors {
 struct List {
     first: Option<Ipv4Addr>,
     last: Option<Ipv4Addr>,
-    /// Returns the links of a neighbor in this list, or `None` if it is not here
+    /// Selects the neighbor's links used by this list
     links: fn(&mut Neighbor) -> &mut Option<Links>,
 }
 
@@ -301,12 +313,6 @@ impl List {
             last: None,
             links,
         }
-    }
-
-    /// Returns the neighbor after `ip` in the list, if any
-    fn next(&self, table: &mut Table, ip: Ipv4Addr) -> Option<Ipv4Addr> {
-        let neighbor = table.get_mut(&ip)?;
-        (self.links)(neighbor).as_ref()?.next
     }
 
     /// Puts a neighbor last, wherever it was

@@ -239,6 +239,8 @@ the lock is never held while waiting.
 - **Lookups do not grow with the tables.** Finding a connection or a
   neighbor is a hash lookup, and a timer costs the same with ten connections
   or a million.
+- **Learning a neighbor cannot interrupt a pending ARP request.** The stack
+  keeps using a known MAC while it checks it again.
 - **Everything has a limit**, set while running and changeable: every table,
   every queue, each socket on its own, so a slow one cannot take from the
   rest, and the buffers of all the sockets together. Past a limit the stack
