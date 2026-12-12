@@ -15,6 +15,9 @@ use crate::{Error, Received, Seed};
 
 mod arp;
 
+/// How many replies an interface can take from the queue before checking for a due ARP request
+const MAX_REPLY_BURST: u8 = 4;
+
 /// How an interface is configured
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct InterfaceConfig {
@@ -47,6 +50,8 @@ pub(crate) struct Interface {
     config: InterfaceConfig,
     neighbors: Neighbors,
     replies: Replies,
+    /// Replies taken since the last check, across calls to `transmit`
+    reply_burst: u8,
     counters: Counters,
 }
 
@@ -57,6 +62,7 @@ impl Interface {
             config,
             neighbors: Neighbors::new(config.max_neighbors, config.confirm_neighbors_after, seed),
             replies: config.reserve_replies()?,
+            reply_burst: 0,
             counters: Counters::default(),
         })
     }
@@ -149,17 +155,24 @@ impl Interface {
         None
     }
 
-    /// Writes the next frame to send, or returns why it is dropped: first the
-    /// replies, then the ARP requests
+    /// Writes the next frame to send, or returns why it is dropped
+    ///
+    /// Gives ARP a turn even if a new reply arrives for every buffer
     fn next_frame(
         &mut self,
         now: Duration,
         routes: InterfaceRoutes<'_>,
         buffer: &mut [u8],
     ) -> Option<Result<usize, BufferTooShort>> {
-        self.replies
-            .send(buffer)
-            .or_else(|| self.send_arp_request(now, routes, buffer))
+        if self.replies.waiting() == 0 || self.reply_burst == MAX_REPLY_BURST {
+            self.reply_burst = 0;
+            if let Some(request) = self.send_arp_request(now, routes, buffer) {
+                return Some(request);
+            }
+        }
+        let reply = self.replies.send(buffer)?;
+        self.reply_burst += 1;
+        Some(reply)
     }
 
     /// Returns when `transmit` has something to send, even if nothing arrives

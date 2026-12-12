@@ -153,11 +153,16 @@ wait(stack.next_deadline(), &device);
 - **A reply that belongs to no connection waits in a slot.** An ARP reply,
   an echo reply, an ICMP error or a reset needs bytes of the frame that
   asked for it, so it is written whole while that frame is lent, into one
-  of a few slots its interface reserves. It leaves at the next transmit,
-  before anything else. With no free slot, an unknown neighbor or a reply
-  larger than the MTU, it is dropped. What belongs to a connection or a
-  neighbor, such as an acknowledgement or an ARP request, needs no slot:
-  it is built from their state when there is room.
+  of a few slots its interface reserves. Replies leave in the order they
+  were queued. The stack drops a reply if no slot is free, the neighbor
+  is unknown or the reply exceeds the MTU. An acknowledgement or an ARP
+  request needs no slot. The stack builds it from the connection's or
+  neighbor's state when the device has room.
+- **Replies do not hold back the rest.** What the stack builds from its state,
+  such as an ARP request or the data of a socket, gets a turn after a few
+  replies at most, even if new ones keep arriving. ARP requests leave in the
+  order they are due, whether first requests or retries. When only one kind
+  of frame is ready, it can use every buffer.
 
 ## One instance, one thread
 

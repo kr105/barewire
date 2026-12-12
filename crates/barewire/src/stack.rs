@@ -195,6 +195,9 @@ impl Stack {
     /// Writes the next frame to send now through an interface at the start of
     /// `buffer`, and returns its length
     ///
+    /// Each interface sends replies in order. While ARP requests are due, it
+    /// sends at most four replies before serving the earliest request
+    ///
     /// Returns `Ok(None)` if there is nothing to send. A buffer that fits the
     /// Ethernet header and the [`mtu`](InterfaceConfig::mtu) fits any frame:
     /// one that does not fit is dropped.
@@ -717,6 +720,122 @@ mod tests {
         assert_eq!(stack.next_deadline(), None); // nobody is left to ask for
         receive(&mut stack, interface, &ECHO_REQUEST);
         assert_eq!(transmit(&mut stack, interface).unwrap(), ECHO_REPLY);
+    }
+
+    #[test]
+    fn arp_requests_progress_while_replies_keep_arriving() {
+        let (mut stack, interface) = new_stack(CONFIG);
+        let other = Ipv4Addr::new(10, 77, 0, 3);
+        receive(&mut stack, interface, &ping_from(other));
+        let ask = arp(Operation::REQUEST, MAC, IP, other);
+
+        // One buffer per turn. A fresh reply is always waiting when it arrives
+        let mut attempts = Vec::new();
+        for turn in 0..100 {
+            let now = SECOND * turn;
+            assert_eq!(receive_at(now, &mut stack, interface, &ARP_REQUEST), Received::Handled);
+            assert_eq!(stack.next_deadline(), Some(Duration::ZERO));
+            let sent = transmit_at(now, &mut stack, interface).unwrap();
+            if sent == ask {
+                attempts.push(turn);
+            } else {
+                assert_eq!(sent, ARP_REPLY);
+            }
+        }
+        assert_eq!(attempts, [4, 9, 14]); // four replies before each attempt
+
+        // The unanswered lookup has expired. Only the three displaced replies remain
+        let now = SECOND * 100;
+        for _ in 0..3 {
+            assert_eq!(transmit_at(now, &mut stack, interface).unwrap(), ARP_REPLY);
+        }
+        assert_eq!(stack.next_deadline(), None);
+        assert_eq!(stack.counters(interface).unwrap().sent, 103);
+    }
+
+    #[test]
+    fn each_interface_shares_transmit_turns_in_order() {
+        let (mut stack, a) = new_stack(CONFIG);
+        let b = stack.add_interface(CONFIG).unwrap();
+        stack.add_address(b, IP, 24).unwrap();
+        let first = Ipv4Addr::new(10, 77, 0, 3);
+        let second = Ipv4Addr::new(10, 77, 0, 4);
+        for id in [a, b] {
+            receive(&mut stack, id, &ping_from(first));
+            receive(&mut stack, id, &ARP_REQUEST); // the first reply, and learn the peer
+            for sequence in 1..8 {
+                receive(&mut stack, id, &ping(sequence, 0));
+            }
+        }
+
+        // Interleave the two interfaces. Each gets its own four replies per request
+        for id in [a, b] {
+            assert_eq!(transmit(&mut stack, id).unwrap(), ARP_REPLY);
+        }
+        for id in [a, b] {
+            receive_at(SECOND, &mut stack, id, &ping_from(second));
+        }
+        for (sequences, target) in [(1..=3, first), (4..=7, second)] {
+            for sequence in sequences {
+                for id in [a, b] {
+                    let sent = transmit_at(SECOND, &mut stack, id).unwrap();
+                    let packet = ipv4::Packet::new(&sent[ethernet::HEADER_LEN..]).unwrap();
+                    let message = icmpv4::Message::new(packet.payload()).unwrap();
+                    assert_eq!(message.echo_sequence(), sequence);
+                }
+            }
+            let ask = arp(Operation::REQUEST, MAC, IP, target);
+            for id in [a, b] {
+                assert_eq!(transmit_at(SECOND, &mut stack, id).unwrap(), ask);
+            }
+        }
+        assert_eq!(stack.next_deadline(), Some(SECOND * 2));
+    }
+
+    #[test]
+    fn new_lookups_cannot_delay_an_overdue_retry() {
+        let (mut stack, interface) = new_stack(CONFIG);
+        receive(&mut stack, interface, &ECHO_REQUEST);
+        assert_eq!(transmit(&mut stack, interface).unwrap(), ASK);
+
+        // Two new lookups arrive after the peer's retry was due
+        let now = SECOND * 2;
+        let first = Ipv4Addr::new(10, 77, 0, 3);
+        let second = Ipv4Addr::new(10, 77, 0, 4);
+        receive_at(now, &mut stack, interface, &ping_from(first));
+        receive_at(now, &mut stack, interface, &ping_from(second));
+        assert_eq!(stack.next_deadline(), Some(SECOND));
+        assert_eq!(transmit_at(now, &mut stack, interface).unwrap(), ASK);
+        assert_eq!(stack.next_deadline(), Some(now));
+
+        // An announcement cancels the first lookup without disturbing either list
+        let announcement = arp(Operation::REQUEST, MacAddress([2, 0, 0, 0, 0, 3]), first, first);
+        assert_eq!(receive_at(now, &mut stack, interface, &announcement), Received::Handled);
+        let ask = arp(Operation::REQUEST, MAC, IP, second);
+        assert_eq!(transmit_at(now, &mut stack, interface).unwrap(), ask);
+        assert_eq!(stack.next_deadline(), Some(now + SECOND));
+        assert_eq!(transmit_at(now + SECOND, &mut stack, interface).unwrap(), ASK);
+    }
+
+    #[test]
+    fn answers_leave_the_other_retries_waiting() {
+        let (mut stack, interface) = new_stack(CONFIG);
+        let [a, b, c] = [3, 4, 5].map(|host| Ipv4Addr::new(10, 77, 0, host));
+        let announcement = |ip| arp(Operation::REQUEST, MacAddress([2, 0, 0, 0, 0, 3]), ip, ip);
+        for ip in [a, b] {
+            receive(&mut stack, interface, &ping_from(ip));
+            transmit(&mut stack, interface).unwrap();
+        }
+
+        // The last one to wait answers, another takes its place, and the first answers
+        receive(&mut stack, interface, &announcement(b));
+        receive(&mut stack, interface, &ping_from(c));
+        transmit(&mut stack, interface).unwrap();
+        receive(&mut stack, interface, &announcement(a));
+
+        assert_eq!(stack.next_deadline(), Some(SECOND));
+        let ask = arp(Operation::REQUEST, MAC, IP, c);
+        assert_eq!(transmit_at(SECOND, &mut stack, interface).unwrap(), ask);
     }
 
     #[test]

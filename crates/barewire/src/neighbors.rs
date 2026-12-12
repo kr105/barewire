@@ -29,8 +29,10 @@ pub(crate) struct Neighbors {
     /// The confirmed neighbors learned from an ARP request and not used yet,
     /// oldest first
     passive: List,
-    /// The neighbors to ask for, the next one first
+    /// First requests, in the order the stack needed them
     asks: List,
+    /// Retries and expirations, in the order the last requests went out
+    retries: List,
     /// How many neighbors fit the table
     max: usize,
     /// How long a neighbor is used without confirming it again
@@ -53,7 +55,7 @@ struct Neighbor {
     confirmed_links: Option<Links>,
     /// Its links in `passive`, where it stays until the stack uses it
     passive_links: Option<Links>,
-    /// Its links in `asks`, where it is while its `asked` is `Some`
+    /// Its links in `asks` before the first attempt, then in `retries`
     ask_links: Option<Links>,
 }
 
@@ -66,6 +68,7 @@ impl Neighbors {
             confirmed: List::new(|neighbor| &mut neighbor.confirmed_links),
             passive: List::new(|neighbor| &mut neighbor.passive_links),
             asks: List::new(|neighbor| &mut neighbor.ask_links),
+            retries: List::new(|neighbor| &mut neighbor.ask_links),
             max,
             confirm_after,
         }
@@ -112,8 +115,7 @@ impl Neighbors {
         };
         let is_passive = neighbor.passive_links.is_some();
         neighbor.known = Some((mac, now));
-        neighbor.asked = None;
-        self.asks.remove(&mut self.table, ip);
+        self.stop_asking(ip);
         self.unconfirmed.remove(&mut self.table, ip);
         if is_passive {
             self.passive.put_last(&mut self.table, ip);
@@ -136,7 +138,7 @@ impl Neighbors {
         self.unconfirmed.remove(&mut self.table, ip);
         self.confirmed.remove(&mut self.table, ip);
         self.passive.remove(&mut self.table, ip);
-        self.asks.remove(&mut self.table, ip);
+        self.stop_asking(ip);
         self.table.remove(&ip);
     }
 
@@ -162,16 +164,19 @@ impl Neighbors {
     /// known
     pub(crate) fn next_ask(&mut self, now: Duration) -> Option<(Ipv4Addr, Option<MacAddress>)> {
         loop {
-            let ip = self.asks.first?;
-            let neighbor = self.table.get_mut(&ip)?;
-            let (times, at) = neighbor.asked?;
+            let (ip, at) = self.first_ask()?;
             if now < at {
                 return None;
             }
+            let neighbor = self.table.get_mut(&ip)?;
+            let (times, _) = neighbor.asked?;
             if times < MAX_ASKS {
                 neighbor.asked = Some((times + 1, now.saturating_add(ASK_INTERVAL)));
                 let mac = neighbor.known.map(|(mac, _)| mac);
-                self.asks.put_last(&mut self.table, ip); // all the others are due before
+                if times == 0 {
+                    self.asks.remove(&mut self.table, ip);
+                }
+                self.retries.put_last(&mut self.table, ip);
                 return Some((ip, mac));
             }
             self.forget(ip);
@@ -180,8 +185,20 @@ impl Neighbors {
 
     /// Returns when the next neighbor has to be asked for
     pub(crate) fn next_deadline(&self) -> Option<Duration> {
-        let neighbor = self.table.get(&self.asks.first?)?;
-        neighbor.asked.map(|(_, at)| at)
+        self.first_ask().map(|(_, at)| at)
+    }
+
+    /// Both lists are in deadline order: time advances and every retry waits
+    /// the same interval. A new lookup cannot jump ahead of an overdue retry
+    fn first_ask(&self) -> Option<(Ipv4Addr, Duration)> {
+        [self.retries.first, self.asks.first]
+            .into_iter()
+            .flatten()
+            .filter_map(|ip| {
+                let (_, at) = self.table.get(&ip)?.asked?;
+                Some((ip, at))
+            })
+            .min_by_key(|&(_, at)| at)
     }
 
     /// Returns the neighbor confirmed the longest ago, if it has to be confirmed
@@ -202,7 +219,15 @@ impl Neighbors {
     fn ask(&mut self, now: Duration, ip: Ipv4Addr) {
         if let Some(neighbor) = self.table.get_mut(&ip) {
             neighbor.asked = Some((0, now));
-            self.asks.put_first(&mut self.table, ip);
+            self.asks.put_last(&mut self.table, ip);
+        }
+    }
+
+    /// The two lists share links, so unlink only from the one that holds `ip`
+    fn stop_asking(&mut self, ip: Ipv4Addr) {
+        if let Some((times, _)) = self.table.get_mut(&ip).and_then(|neighbor| neighbor.asked.take()) {
+            let list = if times == 0 { &mut self.asks } else { &mut self.retries };
+            list.remove(&mut self.table, ip);
         }
     }
 
@@ -282,13 +307,6 @@ impl List {
     fn next(&self, table: &mut Table, ip: Ipv4Addr) -> Option<Ipv4Addr> {
         let neighbor = table.get_mut(&ip)?;
         (self.links)(neighbor).as_ref()?.next
-    }
-
-    /// Puts a neighbor first, wherever it was
-    fn put_first(&mut self, table: &mut Table, ip: Ipv4Addr) {
-        self.remove(table, ip);
-        self.join(table, Some(ip), self.first);
-        self.join(table, None, Some(ip));
     }
 
     /// Puts a neighbor last, wherever it was
