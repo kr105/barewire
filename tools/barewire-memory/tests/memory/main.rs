@@ -1,7 +1,7 @@
 //! Memory failures and allocation-free operation through the public stack API
 
 use std::fmt::Debug;
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 
 use barewire::packet::arp::Operation;
 use barewire::{DropReason, Drops, Error, InterfaceConfig, Received};
@@ -54,6 +54,30 @@ fn with_pending_reply() -> Host {
     let mut host = Host::connected();
     assert_eq!(host.receive(&arp(Operation::REQUEST, PEER, IP)), Received::Handled);
     host
+}
+
+#[test]
+fn a_failed_udp_bind_leaves_the_port_free() {
+    let local = SocketAddrV4::new(IP, 8080);
+    let any = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 8080);
+    check_change(
+        Host::connected,
+        |host| host.stack.udp_bind(local),
+        |host| {
+            let id = host.stack.udp_bind(any).unwrap();
+            host.stack.udp_close(id).unwrap();
+        },
+        |host, id| {
+            assert_eq!(host.stack.udp_bind(any), Err(Error::AddressInUse));
+            let (calls, ()) = allocator::count(|| {
+                host.stack.udp_connect(id, SocketAddrV4::new(PEER, 9000)).unwrap();
+                host.stack.udp_disconnect(id).unwrap();
+                host.stack.udp_close(id).unwrap();
+            });
+            assert_eq!(calls, 0);
+            host.stack.udp_bind(any).unwrap();
+        },
+    );
 }
 
 #[test]

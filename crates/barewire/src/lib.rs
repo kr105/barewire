@@ -17,7 +17,7 @@ mod stack;
 
 pub use counters::{Counters, DropReason, Drops};
 pub use interface::InterfaceConfig;
-pub use stack::{InterfaceId, Received, Stack};
+pub use stack::{InterfaceId, Received, Stack, UdpSocketId};
 
 /// The packet formats the stack reads and writes, re-exported so an
 /// integrator uses the same version the stack was built with
@@ -30,9 +30,15 @@ pub enum Error {
     OutOfMemory,
     /// The stack has no such interface
     UnknownInterface,
+    /// The stack has no open socket with this handle
+    UnknownSocket,
+    /// The local address and port overlap another socket's binding
+    AddressInUse,
+    /// The stack cannot open another socket
+    SocketLimitReached,
     /// The MTU is below the [IPv4 minimum](packet::ipv4::MIN_MTU)
     InvalidMtu,
-    /// The address cannot be assigned to an interface
+    /// The address is invalid for this interface or socket operation
     InvalidAddress,
     /// The prefix is longer than the address, 0 for an address, or too short for
     /// a route's network
@@ -44,6 +50,9 @@ impl fmt::Display for Error {
         match self {
             Self::OutOfMemory => f.write_str("out of memory"),
             Self::UnknownInterface => f.write_str("unknown interface"),
+            Self::UnknownSocket => f.write_str("unknown socket"),
+            Self::AddressInUse => f.write_str("address in use"),
+            Self::SocketLimitReached => f.write_str("socket limit reached"),
             Self::InvalidMtu => write!(f, "MTU must be at least {} bytes", packet::ipv4::MIN_MTU),
             Self::InvalidAddress => f.write_str("invalid address"),
             Self::InvalidPrefix => f.write_str("invalid prefix"),

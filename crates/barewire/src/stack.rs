@@ -10,6 +10,9 @@ use crate::routes::{AddressChange, Routes};
 use crate::{Error, Seed};
 
 mod ipv4;
+mod udp;
+
+pub use udp::UdpSocketId;
 
 /// A network stack, with any number of interfaces
 ///
@@ -21,11 +24,14 @@ mod ipv4;
 /// since some moment, always the same one, such as the start of the program.
 /// The time never goes back.
 ///
-/// For now, it only speaks ARP (RFC 826) and answers pings (RFC 792).
+/// It handles ARP (RFC 826) and answers pings (RFC 792). UDP sockets can
+/// be [bound](Self::udp_bind) and [connected](Self::udp_connect), but the
+/// stack does not send or receive UDP datagrams yet
 pub struct Stack {
     seed: Seed,
     interfaces: Vec<Interface>,
     routes: Routes,
+    udp: udp::Sockets,
 }
 
 /// An interface of a [`Stack`], as [`Stack::add_interface`] returns it
@@ -54,6 +60,7 @@ impl Stack {
             seed,
             interfaces: Vec::new(),
             routes: Routes::new(seed),
+            udp: udp::Sockets::new(seed),
         }
     }
 
@@ -266,6 +273,8 @@ mod tests {
     use barewire_packet::ethernet::{self, EtherType, Frame};
     use barewire_packet::icmpv4::{self, MessageType};
     use barewire_packet::{IpProtocol, MacAddress, ipv4};
+
+    mod udp;
 
     const MAC: MacAddress = MacAddress([0x02, 0, 0, 0, 0, 0x02]);
     const IP: Ipv4Addr = Ipv4Addr::new(10, 77, 0, 2);

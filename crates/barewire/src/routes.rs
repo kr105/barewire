@@ -213,8 +213,15 @@ impl Routes {
     }
 
     /// Returns `true` if `ip` is an address of any interface
-    fn is_local(&self, ip: Ipv4Addr) -> bool {
+    pub(crate) fn is_local(&self, ip: Ipv4Addr) -> bool {
         self.owners.contains_key(&ip)
+    }
+
+    /// Checks a remote address before an interface is chosen
+    ///
+    /// Each interface also rules out the ends of its connected networks
+    pub(crate) fn can_be_remote(&self, ip: Ipv4Addr) -> bool {
+        !is_special(ip) && !self.is_local(ip)
     }
 
     /// Adds an address to an interface or changes its prefix
@@ -410,7 +417,7 @@ impl InterfaceRoutes<'_> {
     /// packets come from and go to (RFC 1122, section 3.2.1.3), and that no
     /// interface has
     pub(crate) fn can_be_another_host(self, ip: Ipv4Addr) -> bool {
-        !is_special(ip) && !self.routes.is_local(ip) && !self.is_reserved(ip)
+        self.routes.can_be_remote(ip) && !self.is_reserved(ip)
     }
 
     /// Returns the interface's address to use when talking to `ip`, if `ip` can
