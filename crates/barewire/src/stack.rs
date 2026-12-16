@@ -12,7 +12,7 @@ use crate::{Error, Seed};
 mod ipv4;
 mod udp;
 
-pub use udp::UdpSocketId;
+pub use udp::{UdpDatagram, UdpSocketId};
 
 /// A network stack, with any number of interfaces
 ///
@@ -24,9 +24,8 @@ pub use udp::UdpSocketId;
 /// since some moment, always the same one, such as the start of the program.
 /// The time never goes back.
 ///
-/// It handles ARP (RFC 826) and answers pings (RFC 792). UDP sockets can
-/// be [bound](Self::udp_bind) and [connected](Self::udp_connect), but the
-/// stack does not send or receive UDP datagrams yet
+/// It handles ARP (RFC 826), answers pings (RFC 792) and receives UDP
+/// datagrams (RFC 768) on [bound sockets](Self::udp_bind)
 pub struct Stack {
     seed: Seed,
     interfaces: Vec<Interface>,
@@ -200,10 +199,13 @@ impl Stack {
 
     /// Handles a frame that arrived now through an interface
     ///
-    /// If it asks for a reply, the reply waits for
+    /// If the frame asks for a reply, the reply waits for
     /// [`transmit`](Self::transmit), in one of the interface's
     /// [`reply_slots`](InterfaceConfig::reply_slots). What is dropped, and
     /// why, also goes to the interface's [`counters`](Self::counters).
+    ///
+    /// An accepted UDP datagram waits in its socket's queue until
+    /// [`udp_recv`](Self::udp_recv) reads it or the socket closes
     ///
     /// Changing an interface's addresses or routes drops its queued replies.
     /// When an address first becomes local, all interfaces drop their queued
@@ -554,7 +556,7 @@ mod tests {
             (|drops| drops.no_route = 1, |packet| packet.set_source(Ipv4Addr::new(192, 0, 2, 1))), // without a gateway
             (|drops| drops.unsupported = 1, |packet| packet.set_more_fragments(true)),
             (|drops| drops.unsupported = 1, |packet| packet.set_fragment_offset(8)),
-            (|drops| drops.unsupported = 1, |packet| packet.set_protocol(IpProtocol::UDP)),
+            (|drops| drops.unsupported = 1, |packet| packet.set_protocol(IpProtocol::TCP)),
             (|drops| drops.malformed = 1, |packet| {
                 let mut message = icmpv4::Message::new(packet.payload_mut()).unwrap();
                 message.set_code(1);

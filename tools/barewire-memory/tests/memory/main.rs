@@ -9,15 +9,15 @@ use barewire::{DropReason, Drops, Error, InterfaceConfig, Received};
 mod allocator;
 mod host;
 
-use host::{CONFIG, Host, IP, PEER, address, arp, other_addresses, ping};
+use host::{CONFIG, Host, IP, PEER, address, arp, other_addresses, ping, udp};
 
 /// Count allocations on a successful run, then fail each on a fresh host
 /// and retry on the same host
-fn check_failures<T>(
-    setup: impl Fn() -> Host,
-    operation: impl Fn(&mut Host) -> T,
-    failed: impl Fn(&mut Host, T),
-    succeeded: impl Fn(&mut Host, T),
+fn check_failures<H, T>(
+    setup: impl Fn() -> H,
+    operation: impl Fn(&mut H) -> T,
+    failed: impl Fn(&mut H, T),
+    succeeded: impl Fn(&mut H, T),
 ) -> usize {
     let mut host = setup();
     let (calls, result) = allocator::count(|| operation(&mut host));
@@ -78,6 +78,95 @@ fn a_failed_udp_bind_leaves_the_port_free() {
             host.stack.udp_bind(any).unwrap();
         },
     );
+}
+
+#[test]
+fn a_failed_udp_receive_keeps_the_queue_and_can_be_retried() {
+    let hello = udp(b"hello");
+    for waiting in 0..=8 {
+        let calls = check_failures(
+            || {
+                let mut host = Host::connected();
+                let id = host.stack.udp_bind(SocketAddrV4::new(IP, 8080)).unwrap();
+                host.stack.udp_set_receive_limit(id, waiting + 1).unwrap();
+                for _ in 0..waiting {
+                    assert_eq!(host.receive(&hello), Received::Handled);
+                }
+                (host, id)
+            },
+            |(host, _)| host.receive(&hello),
+            |(host, _), result| {
+                assert_eq!(result, Received::Dropped(DropReason::OutOfMemory));
+                let drops = host.stack.counters(host.id).unwrap().drops;
+                assert_eq!(
+                    drops,
+                    Drops {
+                        out_of_memory: 1,
+                        ..Drops::default()
+                    }
+                );
+            },
+            |(host, id), result| {
+                assert_eq!(result, Received::Handled);
+                for _ in 0..=waiting {
+                    assert_eq!(host.stack.udp_recv(*id).unwrap().unwrap().payload, b"hello");
+                }
+                assert_eq!(host.stack.udp_recv(*id), Ok(None));
+            },
+        );
+        if waiting == 0 {
+            assert!(calls > 0, "the first UDP datagram made no allocations");
+        }
+    }
+}
+
+#[test]
+fn udp_reuses_buffers_after_read_close_and_failure() {
+    use barewire::packet;
+
+    const MAX_PAYLOAD: &[u8] = &[0xa5; u16::MAX as usize - packet::ipv4::MIN_HEADER_LEN - packet::udp::HEADER_LEN];
+    let hello = udp(b"hello");
+    let large = udp(MAX_PAYLOAD);
+
+    let check_reuse = |host: &mut Host, id| {
+        let (calls, ()) = allocator::count(|| {
+            for _ in 0..1_000 {
+                for _ in 0..3 {
+                    assert_eq!(host.receive(&hello), Received::Handled);
+                }
+                for _ in 0..3 {
+                    assert_eq!(host.stack.udp_recv(id).unwrap().unwrap().payload, b"hello");
+                }
+            }
+        });
+        assert_eq!(calls, 0);
+    };
+
+    let calls = check_failures(
+        || {
+            let mut host = Host::connected();
+            let local = SocketAddrV4::new(IP, 8080);
+            let first = host.stack.udp_bind(local).unwrap();
+            for _ in 0..3 {
+                assert_eq!(host.receive(&hello), Received::Handled);
+            }
+            host.stack.udp_recv(first).unwrap().unwrap();
+            host.stack.udp_close(first).unwrap();
+            let next = host.stack.udp_bind(local).unwrap();
+            (host, next)
+        },
+        |(host, _)| host.receive(&large),
+        |(host, id), result| {
+            assert_eq!(result, Received::Dropped(DropReason::OutOfMemory));
+            check_reuse(host, *id);
+        },
+        |(host, id), result| {
+            assert_eq!(result, Received::Handled);
+            assert_eq!(host.stack.udp_recv(*id).unwrap().unwrap().payload, MAX_PAYLOAD);
+            check_reuse(host, *id);
+        },
+    );
+    assert!(calls > 0, "the large datagram made no allocations");
 }
 
 #[test]

@@ -6,7 +6,12 @@ use core::net::{Ipv4Addr, SocketAddrV4};
 use hashbrown::HashMap;
 
 use super::Stack;
-use crate::{Error, Seed};
+use crate::{DropReason, Error, Seed};
+
+mod receive;
+
+pub use receive::UdpDatagram;
+use receive::{Buffers, Queue};
 
 /// Dynamic ports run from 49152 through 65535 (RFC 6335, section 6)
 const FIRST_EPHEMERAL: u16 = 49152;
@@ -26,15 +31,19 @@ pub struct UdpSocketId {
 struct Socket {
     generation: u64,
     peer: Option<SocketAddrV4>,
+    incoming: Queue,
 }
 
+type Bindings = HashMap<SocketAddrV4, Socket, Seed>;
+
 pub(super) struct Sockets {
-    bound: HashMap<SocketAddrV4, Socket, Seed>,
+    bound: Bindings,
     /// How many sockets use each port, so binding a wildcard never has to
     /// visit every socket
     per_port: HashMap<u16, usize, Seed>,
     last_generation: u64,
     max: usize,
+    buffers: Buffers,
 }
 
 impl Stack {
@@ -70,7 +79,8 @@ impl Stack {
 
     /// Sets or replaces the peer of a UDP socket without sending a packet
     ///
-    /// This leaves the binding unchanged and does not look up a route
+    /// Only new datagrams from this IP and port will be accepted. The
+    /// binding and queued datagrams stay unchanged. No route is looked up
     ///
     /// # Errors
     ///
@@ -78,7 +88,7 @@ impl Stack {
     /// [`Error::InvalidAddress`] for port zero or an IP that cannot be a
     /// remote host. On error the previous peer is kept
     pub fn udp_connect(&mut self, id: UdpSocketId, peer: SocketAddrV4) -> Result<(), Error> {
-        let socket = self.udp.get_mut(id)?;
+        let socket = id.get_mut(&mut self.udp.bound)?;
         if peer.port() == 0 || !self.routes.can_be_remote(*peer.ip()) {
             return Err(Error::InvalidAddress);
         }
@@ -86,13 +96,13 @@ impl Stack {
         Ok(())
     }
 
-    /// Clears the peer, if any, leaving the socket bound
+    /// Accepts datagrams from any peer again, keeping the binding and queue
     ///
     /// # Errors
     ///
     /// Returns [`Error::UnknownSocket`] for a closed socket
     pub fn udp_disconnect(&mut self, id: UdpSocketId) -> Result<(), Error> {
-        self.udp.get_mut(id)?.peer = None;
+        id.get_mut(&mut self.udp.bound)?.peer = None;
         Ok(())
     }
 
@@ -102,7 +112,7 @@ impl Stack {
     ///
     /// Returns [`Error::UnknownSocket`] for a closed socket
     pub fn udp_local_addr(&self, id: UdpSocketId) -> Result<SocketAddrV4, Error> {
-        self.udp.get(id)?;
+        id.get(&self.udp.bound)?;
         Ok(id.local)
     }
 
@@ -112,16 +122,59 @@ impl Stack {
     ///
     /// Returns [`Error::UnknownSocket`] for a closed socket
     pub fn udp_peer_addr(&self, id: UdpSocketId) -> Result<Option<SocketAddrV4>, Error> {
-        Ok(self.udp.get(id)?.peer)
+        Ok(id.get(&self.udp.bound)?.peer)
     }
 
-    /// Closes a UDP socket and releases its local binding
+    /// Sets how many datagrams can wait on this socket, initially 32
+    ///
+    /// Empty datagrams count too. Lowering the limit keeps queued datagrams
+    /// and drops new arrivals until there is room. Zero disables reception
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::UnknownSocket`] for a closed socket
+    pub fn udp_set_receive_limit(&mut self, id: UdpSocketId, datagrams: usize) -> Result<(), Error> {
+        id.get_mut(&mut self.udp.bound)?.incoming.limit = datagrams;
+        Ok(())
+    }
+
+    /// Takes the oldest datagram from the socket, or returns `Ok(None)`
+    /// if its queue is empty
+    ///
+    /// The payload borrows the stack's buffer. Finish reading it before
+    /// calling the stack again
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::UnknownSocket`] for a closed socket
+    pub fn udp_recv(&mut self, id: UdpSocketId) -> Result<Option<UdpDatagram<'_>>, Error> {
+        let socket = id.get_mut(&mut self.udp.bound)?;
+        Ok(socket.incoming.pop(&mut self.udp.buffers))
+    }
+
+    /// Closes a UDP socket, discards queued datagrams and releases its binding
     ///
     /// # Errors
     ///
     /// Returns [`Error::UnknownSocket`] for a closed socket
     pub fn udp_close(&mut self, id: UdpSocketId) -> Result<(), Error> {
         self.udp.close(id)
+    }
+}
+
+impl UdpSocketId {
+    fn get(self, bound: &Bindings) -> Result<&Socket, Error> {
+        bound
+            .get(&self.local)
+            .filter(|socket| socket.generation == self.generation)
+            .ok_or(Error::UnknownSocket)
+    }
+
+    fn get_mut(self, bound: &mut Bindings) -> Result<&mut Socket, Error> {
+        bound
+            .get_mut(&self.local)
+            .filter(|socket| socket.generation == self.generation)
+            .ok_or(Error::UnknownSocket)
     }
 }
 
@@ -132,21 +185,22 @@ impl Sockets {
             per_port: HashMap::with_hasher(seed),
             last_generation: 0,
             max: u16::MAX as usize,
+            buffers: Buffers::new(),
         }
     }
 
-    fn get(&self, id: UdpSocketId) -> Result<&Socket, Error> {
-        self.bound
-            .get(&id.local)
-            .filter(|socket| socket.generation == id.generation)
-            .ok_or(Error::UnknownSocket)
-    }
-
-    fn get_mut(&mut self, id: UdpSocketId) -> Result<&mut Socket, Error> {
-        self.bound
-            .get_mut(&id.local)
-            .filter(|socket| socket.generation == id.generation)
-            .ok_or(Error::UnknownSocket)
+    /// Delivers a validated datagram to the socket bound to its destination
+    pub(super) fn receive(&mut self, datagram: UdpDatagram<'_>) -> Result<(), DropReason> {
+        let socket = if let Some(socket) = self.bound.get_mut(&datagram.destination) {
+            socket
+        } else {
+            let wildcard = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, datagram.destination.port());
+            self.bound.get_mut(&wildcard).ok_or(DropReason::NoUdpSocket)?
+        };
+        if socket.peer.is_some_and(|peer| peer != datagram.source) {
+            return Err(DropReason::WrongUdpPeer);
+        }
+        socket.incoming.push(&mut self.buffers, datagram)
     }
 
     fn bind(&mut self, mut local: SocketAddrV4) -> Result<UdpSocketId, Error> {
@@ -163,13 +217,19 @@ impl Sockets {
         self.bound.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
         self.per_port.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
         *self.per_port.entry(local.port()).or_default() += 1;
-        self.bound.insert(local, Socket { generation, peer: None });
+        let socket = Socket {
+            generation,
+            peer: None,
+            incoming: Queue::new(),
+        };
+        self.bound.insert(local, socket);
         self.last_generation = generation;
         Ok(UdpSocketId { local, generation })
     }
 
     fn close(&mut self, id: UdpSocketId) -> Result<(), Error> {
-        self.get(id)?;
+        let socket = id.get_mut(&mut self.bound)?;
+        socket.incoming.clear(&mut self.buffers);
         self.bound.remove(&id.local);
         let port = id.local.port();
         if let Some(count) = self.per_port.get_mut(&port) {

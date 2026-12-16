@@ -1,12 +1,12 @@
 //! The IPv4 that the stack receives, and the replies it sends
 
-use core::net::Ipv4Addr;
+use core::net::{Ipv4Addr, SocketAddrV4};
 use core::time::Duration;
 
 use barewire_packet::icmpv4::{self, MessageType};
-use barewire_packet::{IpProtocol, ipv4};
+use barewire_packet::{IpProtocol, ipv4, udp};
 
-use super::{InterfaceId, Stack};
+use super::{InterfaceId, Stack, UdpDatagram};
 use crate::counters::DropReason;
 
 /// The TTL of the packets the stack sends: the default that IANA recommends,
@@ -34,8 +34,29 @@ impl Stack {
         }
         match packet.protocol() {
             IpProtocol::ICMP => self.receive_icmpv4(now, id, &packet),
+            IpProtocol::UDP => self.receive_udp(id, &packet),
             _ => Err(DropReason::Unsupported),
         }
+    }
+
+    /// Validates a UDP datagram and passes it to the socket table for delivery
+    fn receive_udp(&mut self, interface: InterfaceId, packet: &ipv4::Packet<&[u8]>) -> Result<(), DropReason> {
+        let datagram = udp::Datagram::new(packet.payload())?;
+        let source = packet.source();
+        let destination = packet.destination();
+
+        // IPv4 allows an omitted UDP checksum. Silently drop datagrams with
+        // an invalid checksum (RFC 1122, section 4.1.3.4)
+        if datagram.verify_ipv4_checksum(source, destination) == udp::ChecksumStatus::Invalid {
+            return Err(DropReason::BadChecksum);
+        }
+
+        self.udp.receive(UdpDatagram {
+            interface,
+            source: SocketAddrV4::new(source, datagram.source_port()),
+            destination: SocketAddrV4::new(destination, datagram.destination_port()),
+            payload: datagram.payload(),
+        })
     }
 
     /// Answers a ping

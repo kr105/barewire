@@ -17,7 +17,7 @@ mod stack;
 
 pub use counters::{Counters, DropReason, Drops};
 pub use interface::InterfaceConfig;
-pub use stack::{InterfaceId, Received, Stack, UdpSocketId};
+pub use stack::{InterfaceId, Received, Stack, UdpDatagram, UdpSocketId};
 
 /// The packet formats the stack reads and writes, re-exported so an
 /// integrator uses the same version the stack was built with

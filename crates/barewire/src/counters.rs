@@ -33,13 +33,19 @@ pub struct Drops {
     pub unsupported: u64,
     /// Received, but as an answer to a request that the stack did not make
     pub unsolicited: u64,
+    /// UDP datagrams for an address and port with no bound socket
+    pub no_udp_socket: u64,
+    /// UDP datagrams from a different peer than the one the socket selected
+    pub wrong_udp_peer: u64,
+    /// UDP datagrams that arrived at a full receive queue
+    pub udp_queue_full: u64,
     /// Not answered, because no route reaches the destination
     pub no_route: u64,
     /// Not answered, because ARP resolution for the next hop started or was already pending
     pub unknown_neighbor: u64,
     /// Not answered, because the neighbor table had no room to start ARP resolution
     pub neighbor_table_full: u64,
-    /// Not answered, because the neighbor table could not reserve memory for ARP resolution
+    /// Dropped because ARP resolution or UDP reception could not reserve memory
     pub out_of_memory: u64,
     /// Not answered, because the reply is longer than the MTU, or than IPv4
     /// allows
@@ -62,6 +68,9 @@ pub enum DropReason {
     NotForUs,
     Unsupported,
     Unsolicited,
+    NoUdpSocket,
+    WrongUdpPeer,
+    UdpQueueFull,
     NoRoute,
     UnknownNeighbor,
     NeighborTableFull,
@@ -109,6 +118,9 @@ impl Counters {
             DropReason::NotForUs => &mut drops.not_for_us,
             DropReason::Unsupported => &mut drops.unsupported,
             DropReason::Unsolicited => &mut drops.unsolicited,
+            DropReason::NoUdpSocket => &mut drops.no_udp_socket,
+            DropReason::WrongUdpPeer => &mut drops.wrong_udp_peer,
+            DropReason::UdpQueueFull => &mut drops.udp_queue_full,
             DropReason::NoRoute => &mut drops.no_route,
             DropReason::UnknownNeighbor => &mut drops.unknown_neighbor,
             DropReason::NeighborTableFull => &mut drops.neighbor_table_full,

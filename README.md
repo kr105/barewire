@@ -26,7 +26,7 @@ lessons on every project.
 
 - [`barewire-packet`](crates/barewire-packet): views over packet buffers
 - [`barewire`](crates/barewire): the stack, with ARP, ping replies and UDP
-  socket management
+  reception over IPv4
 - [`barewire-linux`](crates/barewire-linux): what the Linux devices share
 - [`barewire-tap`](crates/barewire-tap): a TAP device
 - [`barewire-xdp`](crates/barewire-xdp): `AF_XDP` sockets (empty for now)

@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use barewire::packet::arp::{self, Operation};
 use barewire::packet::ethernet::{self, EtherType, Frame};
-use barewire::packet::{IpProtocol, MacAddress, icmpv4, ipv4};
+use barewire::packet::{IpProtocol, MacAddress, icmpv4, ipv4, udp};
 use barewire::{InterfaceConfig, InterfaceId, Received, Stack};
 
 pub const IP: Ipv4Addr = address(2);
@@ -61,6 +61,27 @@ pub fn ping(from: Ipv4Addr) -> [u8; ethernet::HEADER_LEN + ipv4::MIN_HEADER_LEN 
     let mut message = icmpv4::Message::init(packet.payload_mut()).unwrap();
     message.set_message_type(icmpv4::MessageType::ECHO_REQUEST);
     message.fill_checksum();
+    bytes
+}
+
+/// A datagram from PEER:9000 to IP:8080
+pub fn udp(payload: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![0; ethernet::HEADER_LEN + ipv4::MIN_HEADER_LEN + udp::HEADER_LEN + payload.len()];
+    let mut frame = Frame::new(&mut bytes[..]).unwrap();
+    frame.set_destination(CONFIG.mac);
+    frame.set_source(mac(PEER));
+    frame.set_ethertype(EtherType::IPV4);
+    let mut packet = ipv4::Packet::init(frame.payload_mut()).unwrap();
+    packet.set_source(PEER);
+    packet.set_destination(IP);
+    packet.set_ttl(64);
+    packet.set_protocol(IpProtocol::UDP);
+    packet.fill_checksum();
+    let mut datagram = udp::Datagram::init(packet.payload_mut()).unwrap();
+    datagram.set_source_port(9000);
+    datagram.set_destination_port(8080);
+    datagram.payload_mut().copy_from_slice(payload);
+    datagram.fill_ipv4_checksum(PEER, IP);
     bytes
 }
 
