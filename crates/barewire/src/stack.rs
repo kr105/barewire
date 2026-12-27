@@ -276,6 +276,7 @@ mod tests {
     use barewire_packet::icmpv4::{self, MessageType};
     use barewire_packet::{IpProtocol, MacAddress, ipv4};
 
+    mod routes;
     mod udp;
 
     const MAC: MacAddress = MacAddress([0x02, 0, 0, 0, 0, 0x02]);

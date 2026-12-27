@@ -10,9 +10,16 @@ use hashbrown::HashMap;
 use crate::stack::InterfaceId;
 use crate::{Error, Seed};
 
-/// How an interface reaches an address
+/// Where to send an IPv4 packet and which source address to put in its header
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Route {
+pub(crate) struct Ipv4Route {
+    pub(crate) interface: InterfaceId,
+    pub(crate) source: Ipv4Addr,
+    pub(crate) next_hop: Ipv4Addr,
+}
+
+/// How an interface reaches a prefix
+enum Hop {
     /// Reached directly on the link, from `source`
     OnLink { source: Ipv4Addr },
     /// Reached through a gateway
@@ -21,11 +28,10 @@ enum Route {
 
 /// The addresses and routes of every interface, in one table for the stack
 ///
-/// An interface looks up only its own entries, as in the Strong ES Model (RFC
-/// 1122, section 3.3.4.2), but none takes an address of another for a host's.
+/// A packet can leave only through an interface that owns its source
+/// address (Strong ES Model, RFC 1122, section 3.3.4.2)
 ///
-/// Every interface it is given was added with `add_interface`: the stack
-/// checks them where they come in.
+/// The stack checks interface IDs before handing them to the routing table
 pub(crate) struct Routes {
     /// The addresses of each interface, by its index, oldest first
     addresses: Vec<Vec<Address>>,
@@ -86,6 +92,34 @@ impl PrefixEntry {
     /// Returns `true` if the entry says nothing, and can go
     fn is_empty(&self) -> bool {
         self.connected.is_none() && self.explicit.is_none()
+    }
+
+    /// Returns the next hop, preferring a connected network to an explicit route
+    fn hop(&self, routes: &Routes) -> Option<Hop> {
+        if let Some(source) = self.connected {
+            return Some(Hop::OnLink { source });
+        }
+        match self.explicit? {
+            Explicit::OnLink => {
+                let source = routes.addresses[self.interface.0].first()?.ip;
+                Some(Hop::OnLink { source })
+            }
+            Explicit::Gateway(ip) => Some(Hop::Gateway(ip)),
+        }
+    }
+
+    /// Chooses the source and next hop, requiring a gateway to be directly
+    /// reachable on this link (RFC 1122, section 3.3.1.1)
+    fn resolve(&self, routes: &Routes, source: Option<Ipv4Addr>, destination: Ipv4Addr) -> Option<Ipv4Route> {
+        let (default_source, next_hop) = match self.hop(routes)? {
+            Hop::OnLink { source } => (source, destination),
+            Hop::Gateway(ip) => (routes.of(self.interface).address_for(ip)?, ip),
+        };
+        Some(Ipv4Route {
+            interface: self.interface,
+            source: source.unwrap_or(default_source),
+            next_hop,
+        })
     }
 }
 
@@ -222,6 +256,75 @@ impl Routes {
     /// Each interface also rules out the ends of its connected networks
     pub(crate) fn can_be_remote(&self, ip: Ipv4Addr) -> bool {
         !is_special(ip) && !self.is_local(ip)
+    }
+
+    /// Selects the outgoing interface, source and next hop for a unicast packet
+    ///
+    /// A reply stays on its incoming interface. A specified source restricts
+    /// the search to its interfaces before comparing prefix lengths. With
+    /// 0.0.0.0 the route to the next hop supplies the source (RFC 1122,
+    /// sections 3.3.4.2 and 3.3.4.3)
+    pub(crate) fn lookup(
+        &self,
+        source: Ipv4Addr,
+        destination: Ipv4Addr,
+        interface: Option<InterfaceId>,
+    ) -> Option<Ipv4Route> {
+        let source = (!source.is_unspecified()).then_some(source);
+        if let Some(id) = interface {
+            let link = self.of(id);
+            if source.is_some_and(|ip| !link.is_own(ip)) {
+                return None;
+            }
+            let entry = link.longest_match(destination)?;
+            return entry.resolve(self, source, destination);
+        }
+
+        if !self.can_be_remote(destination) {
+            return None;
+        }
+        for entries in self.matching_prefixes(destination) {
+            let mut matched = false;
+            let mut explicit = None;
+            for entry in entries {
+                let link = self.of(entry.interface);
+                if source.is_some_and(|ip| !link.is_own(ip)) {
+                    continue;
+                }
+                matched = true;
+                if link.is_reserved(destination) {
+                    continue;
+                }
+                // A connected network supplies a source and needs no gateway,
+                // so resolution cannot fail. The first connected network wins
+                // over any explicit route
+                if entry.connected.is_some() {
+                    return entry.resolve(self, source, destination);
+                }
+                if explicit.is_none() {
+                    explicit = entry.resolve(self, source, destination);
+                }
+            }
+            // An unusable route still rules out shorter prefixes, even when
+            // the interface has lost its last address
+            if matched {
+                return explicit;
+            }
+        }
+        None
+    }
+
+    /// Yields the entries for each prefix containing `ip`, longest prefix
+    /// first (RFC 4632, section 5.1)
+    fn matching_prefixes(&self, ip: Ipv4Addr) -> impl Iterator<Item = &[PrefixEntry]> {
+        let lengths = (0..=32u8).rev();
+        let used_lengths = lengths.filter(|&len| self.counts[usize::from(len)] > 0);
+
+        used_lengths.filter_map(move |len| {
+            // Only one network of each length can match, e.g. 192.0.2.0/24 for 192.0.2.7
+            let network = ip.to_bits() & mask(len);
+            self.prefixes.get(&(len, network)).map(Vec::as_slice)
+        })
     }
 
     /// Adds an address to an interface or changes its prefix
@@ -406,7 +509,7 @@ impl Routes {
     }
 }
 
-impl InterfaceRoutes<'_> {
+impl<'a> InterfaceRoutes<'a> {
     /// Returns `true` if `ip` is one of the interface's addresses
     pub(crate) fn is_own(self, ip: Ipv4Addr) -> bool {
         let entry = self.routes.ips.get(&(self.interface, ip));
@@ -420,15 +523,26 @@ impl InterfaceRoutes<'_> {
         self.routes.can_be_remote(ip) && !self.is_reserved(ip)
     }
 
-    /// Returns the interface's address to use when talking to `ip`, if `ip` can
-    /// be a neighbor
-    pub(crate) fn address_for(self, ip: Ipv4Addr) -> Option<Ipv4Addr> {
+    /// Finds this interface's most specific route to a remote host
+    fn longest_match(self, ip: Ipv4Addr) -> Option<&'a PrefixEntry> {
         if !self.can_be_another_host(ip) {
             return None;
         }
-        match self.find(ip) {
-            Some(Route::OnLink { source }) => Some(source),
-            _ => None,
+        for entries in self.routes.matching_prefixes(ip) {
+            // A longer prefix may belong only to other interfaces
+            if let Ok(index) = search(entries, self.interface) {
+                return Some(&entries[index]);
+            }
+        }
+        None
+    }
+
+    /// Returns the interface's address to use when talking to `ip`, if `ip` can
+    /// be a neighbor
+    pub(crate) fn address_for(self, ip: Ipv4Addr) -> Option<Ipv4Addr> {
+        match self.longest_match(ip)?.hop(self.routes)? {
+            Hop::OnLink { source } => Some(source),
+            Hop::Gateway(_) => None,
         }
     }
 
@@ -438,59 +552,10 @@ impl InterfaceRoutes<'_> {
         self.address_for(ip).is_some()
     }
 
-    /// Returns the neighbor that a packet for `ip` goes to: `ip` itself if it
-    /// is reached directly on the link, or else the gateway (RFC 1122, section
-    /// 3.3.1.1)
-    pub(crate) fn next_hop(self, ip: Ipv4Addr) -> Option<Ipv4Addr> {
-        if !self.can_be_another_host(ip) {
-            return None;
-        }
-        match self.find(ip)? {
-            Route::OnLink { .. } => Some(ip),
-            Route::Gateway(gateway) if self.is_neighbor(gateway) => Some(gateway),
-            Route::Gateway(_) => None,
-        }
-    }
-
     /// Returns `true` if `ip` is the first or the last address of a connected
     /// network of the interface (RFC 1122, section 3.2.1.3)
     fn is_reserved(self, ip: Ipv4Addr) -> bool {
         let entry = self.routes.ips.get(&(self.interface, ip));
         entry.is_some_and(|entry| entry.reserved_by > 0)
-    }
-
-    /// Returns how the interface reaches `ip`, using the longest matching
-    /// prefix (RFC 4632, section 5.1)
-    ///
-    /// A connected network takes precedence over an explicit route with the
-    /// same prefix.
-    fn find(self, ip: Ipv4Addr) -> Option<Route> {
-        let routes = self.routes;
-        for prefix_len in (0..=32u8).rev() {
-            if routes.counts[usize::from(prefix_len)] == 0 {
-                continue;
-            }
-            let prefix = (prefix_len, ip.to_bits() & mask(prefix_len));
-            let Some(entries) = routes.prefixes.get(&prefix) else {
-                continue;
-            };
-            let Ok(index) = search(entries, self.interface) else {
-                continue;
-            };
-            let entry = &entries[index];
-            if let Some(source) = entry.connected {
-                return Some(Route::OnLink { source });
-            }
-            if let Some(explicit) = entry.explicit {
-                return match explicit {
-                    Explicit::OnLink => {
-                        let source = routes.addresses[self.interface.0].first()?.ip;
-                        Some(Route::OnLink { source })
-                    }
-                    Explicit::Gateway(gateway) => Some(Route::Gateway(gateway)),
-                };
-            }
-        }
-        None
     }
 }

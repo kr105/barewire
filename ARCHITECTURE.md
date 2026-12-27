@@ -292,6 +292,25 @@ interface is dropped, and so is a neighbor's question about it, so the
 addresses of one network cannot be reached from another. An address that has
 to be reached through several interfaces is added to each of them.
 
+For IPv4 unicast, a socket bound to a specific address can send only through
+interfaces that own it. An echo reply stays on the interface that received
+the request. Among the eligible interfaces the longest matching prefix wins.
+For that prefix, a connected network takes precedence over an explicit route,
+then the interface added first wins. A gateway must be reachable directly on
+its own link. If no entry for the winning prefix can be used, the lookup
+fails without trying a shorter prefix, even when the interface has lost
+its last address.
+
+No interface treats an address of the stack as a remote destination.
+A connected network with a prefix shorter than /31 reserves its first
+and last addresses only on its own link. Another interface with a route
+for the same prefix may still reach those addresses.
+
+When the socket leaves the source unspecified, the stack uses the address
+it would use to ask for the next hop with ARP. This is the oldest address
+of the connected network, or the oldest address of the interface for an
+explicit on-link route.
+
 An interface is of one of two kinds. An Ethernet interface has a MAC
 address and neighbors, found with ARP and NDP. An IP interface has no link
 layer: its frames are bare IP packets, as a TUN device carries them.

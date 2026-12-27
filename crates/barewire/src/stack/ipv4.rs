@@ -89,11 +89,8 @@ impl Stack {
         Ok(())
     }
 
-    /// Adds an IPv4 reply to the ones that wait on an interface, and returns
+    /// Routes and queues an IPv4 reply on the incoming interface and returns
     /// its payload of `payload_len` bytes, to be written
-    ///
-    /// The reply goes to the next hop that the interface's routes give for
-    /// `destination`.
     fn add_ipv4_reply(
         &mut self,
         now: Duration,
@@ -103,20 +100,23 @@ impl Stack {
         protocol: IpProtocol,
         payload_len: usize,
     ) -> Result<&mut [u8], DropReason> {
-        let next_hop = self.routes.of(id).next_hop(destination).ok_or(DropReason::NoRoute)?;
+        let route = self
+            .routes
+            .lookup(source, destination, Some(id))
+            .ok_or(DropReason::NoRoute)?;
         // its total length has 16 bits (RFC 791, section 3.1)
         let len = payload_len
             .checked_add(ipv4::MIN_HEADER_LEN)
             .filter(|&len| u16::try_from(len).is_ok())
             .ok_or(DropReason::ReplyTooLong)?;
-        let interface = &mut self.interfaces[id.0]; // every id inside the stack is one of its interfaces
-        let packet = interface.add_ipv4_reply(now, next_hop, len)?;
+        let interface = &mut self.interfaces[route.interface.0];
+        let packet = interface.add_ipv4_reply(now, route.next_hop, len)?;
         let mut header = ipv4::Packet::init(&mut *packet)?;
         // A packet that is never fragmented needs no identification (RFC 6864)
         header.set_dont_fragment(true);
         header.set_ttl(TTL);
         header.set_protocol(protocol);
-        header.set_source(source);
+        header.set_source(route.source);
         header.set_destination(destination);
         header.fill_checksum();
         Ok(&mut packet[ipv4::MIN_HEADER_LEN..])
