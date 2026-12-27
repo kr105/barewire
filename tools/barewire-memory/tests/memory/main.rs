@@ -121,6 +121,55 @@ fn a_failed_udp_receive_keeps_the_queue_and_can_be_retried() {
 }
 
 #[test]
+fn a_failed_udp_send_preserves_the_queue_and_allows_a_retry() {
+    let peer = SocketAddrV4::new(PEER, 9000);
+    let mut failures = 0;
+    for waiting in 0..=8 {
+        failures += check_failures(
+            || {
+                let mut host = Host::connected();
+                let id = host.stack.udp_bind(SocketAddrV4::new(IP, 8080)).unwrap();
+                host.stack.udp_connect(id, peer).unwrap();
+                host.stack.udp_set_send_limit(id, waiting + 1).unwrap();
+                for _ in 0..waiting {
+                    host.stack.udp_send(id, b"waiting").unwrap();
+                }
+                (host, id)
+            },
+            |(host, id)| host.stack.udp_send(*id, b"next"),
+            |(host, _), result| {
+                assert_eq!(result, Err(Error::OutOfMemory));
+                assert_eq!(host.stack.counters(host.id).unwrap().drops, Drops::default());
+            },
+            |(host, id), result| {
+                // The retry must take the last slot, leaving every earlier send in place
+                result.unwrap();
+                assert_eq!(host.stack.udp_send(*id, b""), Err(Error::SendQueueFull));
+            },
+        );
+    }
+    assert!(failures > 0);
+}
+
+#[test]
+fn udp_reuses_buffers_in_both_directions_across_sockets() {
+    let mut host = Host::connected();
+    let local = SocketAddrV4::new(IP, 8080);
+    let peer = SocketAddrV4::new(PEER, 9000);
+    let frame = udp(b"received");
+    let first = host.stack.udp_bind(local).unwrap();
+    host.stack.udp_send_to(first, peer, b"outgoing").unwrap();
+    host.stack.udp_close(first).unwrap();
+    let second = host.stack.udp_bind(local).unwrap();
+    let (calls, ()) = allocator::count(|| {
+        assert_eq!(host.receive(&frame), Received::Handled);
+        assert_eq!(host.stack.udp_recv(second).unwrap().unwrap().payload, b"received");
+        host.stack.udp_send_to(second, peer, b"reused").unwrap();
+    });
+    assert_eq!(calls, 0);
+}
+
+#[test]
 fn udp_reuses_buffers_after_read_close_and_failure() {
     use barewire::packet;
 

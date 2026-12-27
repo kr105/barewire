@@ -1,14 +1,16 @@
-//! UDP receive queues and the buffers they share
+//! UDP send and receive queues and the buffers they share
 
+use alloc::collections::TryReserveError;
 use alloc::vec::Vec;
 use core::net::SocketAddrV4;
 
-use crate::{DropReason, InterfaceId};
+use crate::InterfaceId;
 
-/// A datagram read from a UDP socket with [`Stack::udp_recv`](crate::Stack::udp_recv)
+/// A complete UDP datagram with the endpoints selected for this packet
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct UdpDatagram<'a> {
-    /// The interface the datagram arrived on
+    /// The interface used for this datagram. For [`udp_recv`](crate::Stack::udp_recv)
+    /// this is the interface it arrived on
     pub interface: InterfaceId,
     /// The sender, with port zero if it was omitted (RFC 768)
     pub source: SocketAddrV4,
@@ -18,7 +20,13 @@ pub struct UdpDatagram<'a> {
     pub payload: &'a [u8],
 }
 
-/// A socket's FIFO, indexed into the stack's shared slots
+/// Why a datagram could not be queued
+pub(super) enum QueueError {
+    Full,
+    OutOfMemory,
+}
+
+/// One direction of a socket, indexed into the stack's shared slots
 pub(super) struct Queue {
     first: Option<usize>,
     last: Option<usize>,
@@ -48,8 +56,9 @@ impl Buffers {
         }
     }
 
-    /// Only unlink a free slot once its payload fits
-    fn store(&mut self, datagram: UdpDatagram<'_>) -> Result<usize, DropReason> {
+    /// Stores the datagram and returns its slot, leaving the free list
+    /// intact if the payload does not fit and its buffer cannot grow
+    fn store(&mut self, datagram: UdpDatagram<'_>) -> Result<usize, TryReserveError> {
         let mut slot = Slot {
             interface: datagram.interface,
             source: datagram.source,
@@ -65,7 +74,7 @@ impl Buffers {
             *free = slot;
             Ok(index)
         } else {
-            self.slots.try_reserve(1).map_err(|_| DropReason::OutOfMemory)?;
+            self.slots.try_reserve(1)?;
             copy_payload(&mut slot.payload, datagram.payload)?;
             let index = self.slots.len();
             self.slots.push(slot);
@@ -74,9 +83,9 @@ impl Buffers {
     }
 }
 
-fn copy_payload(buffer: &mut Vec<u8>, payload: &[u8]) -> Result<(), DropReason> {
+fn copy_payload(buffer: &mut Vec<u8>, payload: &[u8]) -> Result<(), TryReserveError> {
     buffer.clear();
-    buffer.try_reserve(payload.len()).map_err(|_| DropReason::OutOfMemory)?;
+    buffer.try_reserve(payload.len())?;
     buffer.extend_from_slice(payload);
     Ok(())
 }
@@ -91,11 +100,12 @@ impl Queue {
         }
     }
 
-    pub(super) fn push(&mut self, buffers: &mut Buffers, datagram: UdpDatagram<'_>) -> Result<(), DropReason> {
+    /// Appends a datagram only after its entire payload has been stored
+    pub(super) fn push(&mut self, buffers: &mut Buffers, datagram: UdpDatagram<'_>) -> Result<(), QueueError> {
         if self.len >= self.limit {
-            return Err(DropReason::UdpQueueFull);
+            return Err(QueueError::Full);
         }
-        let index = buffers.store(datagram)?;
+        let index = buffers.store(datagram).map_err(|_| QueueError::OutOfMemory)?;
         if let Some(last) = self.last {
             buffers.slots[last].next = Some(index);
         } else {
@@ -106,7 +116,8 @@ impl Queue {
         Ok(())
     }
 
-    /// The slot can be reused as soon as the borrower releases the payload
+    /// Takes the oldest datagram and makes its slot available for reuse
+    /// as soon as the borrower releases the payload
     pub(super) fn pop<'a>(&mut self, buffers: &'a mut Buffers) -> Option<UdpDatagram<'a>> {
         let index = self.first?;
         let slot = &mut buffers.slots[index];

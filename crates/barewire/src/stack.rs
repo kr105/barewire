@@ -24,8 +24,9 @@ pub use udp::{UdpDatagram, UdpSocketId};
 /// since some moment, always the same one, such as the start of the program.
 /// The time never goes back.
 ///
-/// It handles ARP (RFC 826), answers pings (RFC 792) and receives UDP
-/// datagrams (RFC 768) on [bound sockets](Self::udp_bind)
+/// It handles ARP (RFC 826) and answers pings (RFC 792). [Bound UDP
+/// sockets](Self::udp_bind) receive datagrams and queue outgoing ones
+/// (RFC 768). [`transmit`](Self::transmit) does not yet emit UDP frames
 pub struct Stack {
     seed: Seed,
     interfaces: Vec<Interface>,

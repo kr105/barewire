@@ -1,4 +1,4 @@
-//! UDP socket operations through the public stack API
+//! UDP socket operations and the datagrams they queue
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -74,6 +74,7 @@ fn connecting_changes_only_the_peer() {
         SocketAddrV4::new(Ipv4Addr::new(224, 0, 0, 1), 9000),
     ] {
         assert_eq!(stack.udp_connect(id, invalid), Err(Error::InvalidAddress));
+        assert_eq!(stack.udp_send_to(id, invalid, b""), Err(Error::InvalidAddress));
         assert_eq!(stack.udp_peer_addr(id), Ok(Some(PEER)));
     }
 
@@ -94,6 +95,7 @@ fn closing_invalidates_every_copy_even_after_rebinding() {
     let old = stack.udp_bind(LOCAL).unwrap();
     let bytes = frame(PEER, LOCAL, b"before close");
     assert_eq!(receive(&mut stack, interface, &bytes), Received::Handled);
+    stack.udp_send_to(old, PEER, b"outgoing").unwrap();
     stack.udp_close(old).unwrap();
     assert_eq!(stack.udp_close(old), Err(Error::UnknownSocket));
 
@@ -106,8 +108,12 @@ fn closing_invalidates_every_copy_even_after_rebinding() {
     assert_eq!(stack.udp_disconnect(old), Err(Error::UnknownSocket));
     assert_eq!(stack.udp_set_receive_limit(old, 0), Err(Error::UnknownSocket));
     assert_eq!(stack.udp_recv(old), Err(Error::UnknownSocket));
+    assert_eq!(stack.udp_set_send_limit(old, 0), Err(Error::UnknownSocket));
+    assert_eq!(stack.udp_send(old, b""), Err(Error::UnknownSocket));
+    assert_eq!(stack.udp_send_to(old, PEER, b""), Err(Error::UnknownSocket));
     assert_eq!(stack.udp_close(old), Err(Error::UnknownSocket));
     assert_eq!(stack.udp_recv(new), Ok(None));
+    assert_eq!(stack.udp.pop_outgoing(new), None);
     assert_eq!(stack.udp_peer_addr(new), Ok(Some(PEER)));
     assert_eq!(stack.udp_bind(ANY), Err(Error::AddressInUse));
 }
@@ -334,4 +340,119 @@ fn a_full_queue_keeps_older_datagrams_and_accepts_more_after_a_read() {
             ..Drops::default()
         }
     );
+}
+
+#[test]
+fn queued_sends_keep_their_endpoints_and_bytes_when_the_peer_changes() {
+    let (mut stack, first) = new_stack(CONFIG);
+    let second = stack.add_interface(CONFIG).unwrap();
+    let ip = Ipv4Addr::new(10, 78, 0, 2);
+    let gateway = Ipv4Addr::new(10, 78, 0, 1);
+    let remote = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 1234);
+    stack.add_address(second, ip, 24).unwrap();
+    stack
+        .add_route(second, Ipv4Addr::UNSPECIFIED, 0, Some(gateway))
+        .unwrap();
+
+    let id = stack.udp_bind(ANY).unwrap();
+    assert_eq!(stack.udp_send(id, b"hello"), Err(Error::NotConnected));
+    stack.udp_connect(id, PEER).unwrap();
+    let mut bytes = *b"hello";
+    stack.udp_send(id, &bytes).unwrap();
+    bytes.fill(0);
+    stack.udp_send_to(id, remote, b"").unwrap();
+    assert_eq!(stack.udp_peer_addr(id), Ok(Some(PEER)));
+    assert_eq!(stack.udp_local_addr(id), Ok(ANY));
+    stack.udp_disconnect(id).unwrap();
+    assert_eq!(stack.udp_send(id, b""), Err(Error::NotConnected));
+
+    assert_eq!(
+        stack.udp.pop_outgoing(id),
+        Some(UdpDatagram {
+            interface: first,
+            source: LOCAL,
+            destination: PEER,
+            payload: b"hello",
+        })
+    );
+    assert_eq!(
+        stack.udp.pop_outgoing(id),
+        Some(UdpDatagram {
+            interface: second,
+            source: SocketAddrV4::new(ip, ANY.port()),
+            destination: remote,
+            payload: b"",
+        })
+    );
+    assert_eq!(stack.udp.pop_outgoing(id), None);
+}
+
+#[test]
+fn a_connected_send_checks_the_current_addresses_and_route() {
+    let (mut stack, interface) = new_stack(CONFIG);
+    let local = SocketAddrV4::new(Ipv4Addr::new(10, 77, 0, 3), 8080);
+    let remote = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 9000);
+    stack.add_address(interface, *local.ip(), 32).unwrap();
+    let id = stack.udp_bind(local).unwrap();
+    stack.udp_set_send_limit(id, 1).unwrap();
+    stack.udp_connect(id, remote).unwrap();
+    assert_eq!(stack.udp_send(id, b"no route"), Err(Error::NoRoute));
+
+    stack.add_route(interface, *remote.ip(), 32, Some(PEER_IP)).unwrap();
+    stack.add_address(interface, *remote.ip(), 32).unwrap();
+    assert_eq!(stack.udp_send(id, b"local peer"), Err(Error::InvalidAddress));
+    stack.remove_address(interface, *remote.ip()).unwrap();
+    stack.remove_address(interface, *local.ip()).unwrap();
+    assert_eq!(stack.udp_send(id, b"lost source"), Err(Error::InvalidAddress));
+    stack.add_address(interface, *local.ip(), 32).unwrap();
+    stack.udp_send(id, b"ok").unwrap();
+    assert_eq!(stack.udp.pop_outgoing(id).unwrap().source, local);
+}
+
+#[test]
+fn sends_fit_both_the_selected_mtu_and_the_ipv4_length_field() {
+    let (mut stack, large) = new_stack(crate::InterfaceConfig {
+        mtu: 65_536,
+        reply_slots: 0,
+        ..CONFIG
+    });
+    let small = stack
+        .add_interface(crate::InterfaceConfig { mtu: 68, ..CONFIG })
+        .unwrap();
+    stack.add_address(small, Ipv4Addr::new(10, 78, 0, 2), 24).unwrap();
+    let other = SocketAddrV4::new(Ipv4Addr::new(10, 78, 0, 1), 9000);
+    let id = stack.udp_bind(ANY).unwrap();
+    stack.udp_set_send_limit(id, 1).unwrap();
+    let bytes = vec![0xa5; 65_508];
+    for (destination, interface, limit) in [(other, small, 40), (PEER, large, 65_507)] {
+        let over = stack.udp_send_to(id, destination, &bytes[..=limit]);
+        assert_eq!(over, Err(Error::DatagramTooLong));
+        stack.udp_send_to(id, destination, &bytes[..limit]).unwrap();
+        let queued = stack.udp.pop_outgoing(id).unwrap();
+        assert_eq!(queued.interface, interface);
+        assert_eq!(queued.payload, &bytes[..limit]);
+    }
+}
+
+#[test]
+fn lowering_the_send_limit_keeps_queued_data_and_allows_reception() {
+    let (mut stack, interface) = new_stack(CONFIG);
+    let id = stack.udp_bind(LOCAL).unwrap();
+    stack.udp_set_send_limit(id, 2).unwrap();
+    stack.udp_send_to(id, PEER, b"first").unwrap();
+    stack.udp_send_to(id, PEER, b"").unwrap();
+    let full = Err(Error::SendQueueFull);
+    assert_eq!(stack.udp_send_to(id, PEER, b"third"), full);
+    stack.udp_set_send_limit(id, 1).unwrap();
+    let bytes = frame(PEER, LOCAL, b"incoming");
+    assert_eq!(receive(&mut stack, interface, &bytes), Received::Handled);
+    assert_eq!(stack.udp.pop_outgoing(id).unwrap().payload, b"first");
+    assert_eq!(stack.udp_send_to(id, PEER, b"third"), full);
+    assert_eq!(stack.udp_recv(id).unwrap().unwrap().payload, b"incoming");
+    assert_eq!(stack.udp.pop_outgoing(id).unwrap().payload, b"");
+    stack.udp_send_to(id, PEER, b"third").unwrap();
+    assert_eq!(stack.udp.pop_outgoing(id).unwrap().payload, b"third");
+    stack.udp_set_send_limit(id, 0).unwrap();
+    assert_eq!(stack.udp_send_to(id, PEER, b""), full);
+    assert_eq!(stack.counters(interface).unwrap().drops, Drops::default());
 }

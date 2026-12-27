@@ -3,15 +3,16 @@
 use core::hash::BuildHasher;
 use core::net::{Ipv4Addr, SocketAddrV4};
 
+use barewire_packet::{ipv4, udp};
 use hashbrown::HashMap;
 
 use super::Stack;
 use crate::{DropReason, Error, Seed};
 
-mod receive;
+mod queue;
 
-pub use receive::UdpDatagram;
-use receive::{Buffers, Queue};
+pub use queue::UdpDatagram;
+use queue::{Buffers, Queue, QueueError};
 
 /// Dynamic ports run from 49152 through 65535 (RFC 6335, section 6)
 const FIRST_EPHEMERAL: u16 = 49152;
@@ -32,6 +33,7 @@ struct Socket {
     generation: u64,
     peer: Option<SocketAddrV4>,
     incoming: Queue,
+    outgoing: Queue,
 }
 
 type Bindings = HashMap<SocketAddrV4, Socket, Seed>;
@@ -79,8 +81,9 @@ impl Stack {
 
     /// Sets or replaces the peer of a UDP socket without sending a packet
     ///
-    /// Only new datagrams from this IP and port will be accepted. The
-    /// binding and queued datagrams stay unchanged. No route is looked up
+    /// Only new datagrams from this IP and port will be accepted, and
+    /// [`udp_send`](Self::udp_send) will use it as the destination. The
+    /// binding and both queues stay unchanged. No route is looked up
     ///
     /// # Errors
     ///
@@ -96,7 +99,8 @@ impl Stack {
         Ok(())
     }
 
-    /// Accepts datagrams from any peer again, keeping the binding and queue
+    /// Clears the default destination and accepts datagrams from any peer
+    /// again, keeping the binding and both queues
     ///
     /// # Errors
     ///
@@ -125,7 +129,7 @@ impl Stack {
         Ok(id.get(&self.udp.bound)?.peer)
     }
 
-    /// Sets how many datagrams can wait on this socket, initially 32
+    /// Sets how many incoming datagrams can wait on this socket, initially 32
     ///
     /// Empty datagrams count too. Lowering the limit keeps queued datagrams
     /// and drops new arrivals until there is room. Zero disables reception
@@ -152,7 +156,92 @@ impl Stack {
         Ok(socket.incoming.pop(&mut self.udp.buffers))
     }
 
-    /// Closes a UDP socket, discards queued datagrams and releases its binding
+    /// Sets how many outgoing datagrams can wait on this socket, initially 32
+    ///
+    /// Empty datagrams count too. Lowering the limit keeps queued datagrams
+    /// and refuses new sends until there is room. Zero disables new sends
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::UnknownSocket`] for a closed socket
+    pub fn udp_set_send_limit(&mut self, id: UdpSocketId, datagrams: usize) -> Result<(), Error> {
+        id.get_mut(&mut self.udp.bound)?.outgoing.limit = datagrams;
+        Ok(())
+    }
+
+    /// Queues a complete datagram for the peer set by [`udp_connect`](Self::udp_connect)
+    ///
+    /// As with [`udp_send_to`](Self::udp_send_to), success means that the
+    /// stack copied the payload. [`Stack::transmit`] does not yet emit UDP frames
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotConnected`] if the socket has no peer, or the
+    /// same errors as [`udp_send_to`](Self::udp_send_to)
+    pub fn udp_send(&mut self, id: UdpSocketId, payload: &[u8]) -> Result<(), Error> {
+        self.queue_udp(id, None, payload)
+    }
+
+    /// Queues a complete datagram for `destination` without changing the peer
+    ///
+    /// A wildcard socket takes its source address from the route. The stack
+    /// copies the payload, which may be empty, and keeps both endpoints even
+    /// if the socket changes peers. [`Stack::transmit`] does not yet emit UDP frames
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::UnknownSocket`] for a closed socket, [`Error::InvalidAddress`]
+    /// for a removed local address, port zero or an invalid remote IP,
+    /// [`Error::NoRoute`] if no route can reach the destination from this socket,
+    /// [`Error::DatagramTooLong`] if the packet exceeds the outgoing MTU or the
+    /// IPv4 length limit, [`Error::SendQueueFull`] at the socket's send limit,
+    /// or [`Error::OutOfMemory`] if the buffers cannot grow. Nothing is queued on error
+    pub fn udp_send_to(&mut self, id: UdpSocketId, destination: SocketAddrV4, payload: &[u8]) -> Result<(), Error> {
+        self.queue_udp(id, Some(destination), payload)
+    }
+
+    /// Selects the endpoints and checks the route and packet length before
+    /// committing a datagram to the socket's send queue
+    fn queue_udp(&mut self, id: UdpSocketId, destination: Option<SocketAddrV4>, payload: &[u8]) -> Result<(), Error> {
+        let socket = id.get_mut(&mut self.udp.bound)?;
+        let destination = destination.or(socket.peer).ok_or(Error::NotConnected)?;
+        if destination.port() == 0 {
+            return Err(Error::InvalidAddress);
+        }
+        let local = *id.local.ip();
+        let remote = *destination.ip();
+        let Some(route) = self.routes.lookup(local, remote, None) else {
+            // A binding and peer can outlive the addresses that made them valid
+            let missing_source = !local.is_unspecified() && !self.routes.is_local(local);
+            if missing_source || !self.routes.can_be_remote(remote) {
+                return Err(Error::InvalidAddress);
+            }
+            return Err(Error::NoRoute);
+        };
+
+        // The IPv4 total length includes both headers (RFC 791, section 3.1)
+        let mtu = self.interfaces[route.interface.0].mtu();
+        let max_packet = mtu.min(usize::from(u16::MAX));
+        if payload.len() > max_packet - ipv4::MIN_HEADER_LEN - udp::HEADER_LEN {
+            return Err(Error::DatagramTooLong);
+        }
+
+        let datagram = UdpDatagram {
+            interface: route.interface,
+            source: SocketAddrV4::new(route.source, id.local.port()),
+            destination,
+            payload,
+        };
+        socket
+            .outgoing
+            .push(&mut self.udp.buffers, datagram)
+            .map_err(|err| match err {
+                QueueError::Full => Error::SendQueueFull,
+                QueueError::OutOfMemory => Error::OutOfMemory,
+            })
+    }
+
+    /// Closes a UDP socket, discards both queues and releases its binding
     ///
     /// # Errors
     ///
@@ -200,7 +289,20 @@ impl Sockets {
         if socket.peer.is_some_and(|peer| peer != datagram.source) {
             return Err(DropReason::WrongUdpPeer);
         }
-        socket.incoming.push(&mut self.buffers, datagram)
+        socket
+            .incoming
+            .push(&mut self.buffers, datagram)
+            .map_err(|err| match err {
+                QueueError::Full => DropReason::UdpQueueFull,
+                QueueError::OutOfMemory => DropReason::OutOfMemory,
+            })
+    }
+
+    /// Takes the oldest queued send for inspection by the socket tests
+    #[cfg(test)]
+    pub(super) fn pop_outgoing(&mut self, id: UdpSocketId) -> Option<UdpDatagram<'_>> {
+        let socket = id.get_mut(&mut self.bound).unwrap();
+        socket.outgoing.pop(&mut self.buffers)
     }
 
     fn bind(&mut self, mut local: SocketAddrV4) -> Result<UdpSocketId, Error> {
@@ -221,6 +323,7 @@ impl Sockets {
             generation,
             peer: None,
             incoming: Queue::new(),
+            outgoing: Queue::new(),
         };
         self.bound.insert(local, socket);
         self.last_generation = generation;
@@ -230,6 +333,7 @@ impl Sockets {
     fn close(&mut self, id: UdpSocketId) -> Result<(), Error> {
         let socket = id.get_mut(&mut self.bound)?;
         socket.incoming.clear(&mut self.buffers);
+        socket.outgoing.clear(&mut self.buffers);
         self.bound.remove(&id.local);
         let port = id.local.port();
         if let Some(count) = self.per_port.get_mut(&port) {

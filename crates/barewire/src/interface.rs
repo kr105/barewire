@@ -96,6 +96,11 @@ impl Interface {
         Ok(())
     }
 
+    /// Returns the maximum packet length without the Ethernet header
+    pub(crate) fn mtu(&self) -> usize {
+        self.config.mtu
+    }
+
     /// Returns what the interface has counted
     pub(crate) fn counters(&self) -> &Counters {
         &self.counters

@@ -273,8 +273,13 @@ their replies: doing it outside would take the stack's routes and neighbors.
 
 - **A listening socket keeps listening.** Connections wait in its queue, and
   accepting one takes it out as a new socket.
-- **Closing does not wait.** The stack sends what is left, ends the
-  connection on its own and frees it.
+- **UDP queues whole datagrams.** Each send selects its source, destination
+  and interface before copying the payload. A send to an explicit destination
+  leaves the socket's peer unchanged. Changing the peer affects future
+  calls and leaves both queues intact.
+- **Closing does not wait.** Closing a UDP socket releases its binding and
+  returns both queues' buffers to the stack. For TCP the stack sends what
+  is left, ends the connection on its own and frees it.
 - **A socket says why its connection ended**: refused, reset, timed out.
 - **An old handle is an error**, not a panic.
 

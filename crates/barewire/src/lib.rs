@@ -36,6 +36,14 @@ pub enum Error {
     AddressInUse,
     /// The stack cannot open another socket
     SocketLimitReached,
+    /// The operation requires a peer and the socket has none
+    NotConnected,
+    /// No route reaches the destination from the socket's local address
+    NoRoute,
+    /// The datagram would exceed the IPv4 length limit or the outgoing MTU
+    DatagramTooLong,
+    /// The socket cannot queue another outgoing datagram
+    SendQueueFull,
     /// The MTU is below the [IPv4 minimum](packet::ipv4::MIN_MTU)
     InvalidMtu,
     /// The address is invalid for this interface or socket operation
@@ -53,6 +61,10 @@ impl fmt::Display for Error {
             Self::UnknownSocket => f.write_str("unknown socket"),
             Self::AddressInUse => f.write_str("address in use"),
             Self::SocketLimitReached => f.write_str("socket limit reached"),
+            Self::NotConnected => f.write_str("socket has no peer"),
+            Self::NoRoute => f.write_str("no route to destination"),
+            Self::DatagramTooLong => f.write_str("datagram too long"),
+            Self::SendQueueFull => f.write_str("send queue full"),
             Self::InvalidMtu => write!(f, "MTU must be at least {} bytes", packet::ipv4::MIN_MTU),
             Self::InvalidAddress => f.write_str("invalid address"),
             Self::InvalidPrefix => f.write_str("invalid prefix"),
