@@ -551,3 +551,67 @@ fn changing_gateways_reuses_all_reply_slots() {
     });
     assert_eq!(calls, 0);
 }
+
+#[test]
+fn udp_reclaims_spare_payload_capacity_without_losing_live_data() {
+    let small = udp(b"a");
+    let rest = udp(b"bcdefgh");
+    let calls = check_failures(
+        || {
+            let mut host = Host::connected();
+            let id = host.stack.udp_bind(SocketAddrV4::new(IP, 8080)).unwrap();
+            host.stack.set_udp_buffer_limits(2, 8);
+            assert_eq!(host.receive(&udp(b"12345678")), Received::Handled);
+            host.stack.udp_recv(id).unwrap().unwrap();
+            // The first byte reuses the entire allocation until another packet needs it
+            let (calls, received) = allocator::count(|| host.receive(&small));
+            assert_eq!(received, Received::Handled);
+            assert_eq!(calls, 0);
+            (host, id)
+        },
+        |(host, _)| host.receive(&rest),
+        |(host, id), result| {
+            assert_eq!(result, Received::Dropped(DropReason::OutOfMemory));
+            assert_eq!(host.stack.udp_readiness(*id).unwrap().send_capacity, Some(7));
+        },
+        |(host, id), result| {
+            assert_eq!(result, Received::Handled);
+            assert_eq!(host.stack.udp_recv(*id).unwrap().unwrap().payload, b"a");
+            assert_eq!(host.stack.udp_recv(*id).unwrap().unwrap().payload, b"bcdefgh");
+        },
+    );
+    assert!(calls >= 2);
+}
+
+#[test]
+fn resolving_a_shared_hop_and_notifying_blocked_sockets_needs_no_memory() {
+    let mut host = Host::connected();
+    let peer = SocketAddrV4::new(PEER, 9000);
+    let mut senders = Vec::new();
+    for port in 8080..8144 {
+        let id = host.stack.udp_bind(SocketAddrV4::new(IP, port)).unwrap();
+        host.stack.udp_set_send_limit(id, 1).unwrap();
+        host.stack.udp_send_to(id, peer, &port.to_be_bytes()).unwrap();
+        senders.push(id);
+    }
+    host.expect_arp(Operation::REQUEST, PEER);
+    let answer = arp(Operation::REPLY, PEER, IP);
+    let (calls, ()) = allocator::count(|| {
+        for &id in &senders {
+            assert_eq!(host.stack.udp_send_to(id, peer, b""), Err(Error::SendQueueFull));
+        }
+        assert_eq!(host.receive(&answer), Received::Handled);
+        assert_eq!(host.stack.udp_next_event(), None);
+        for &id in &senders {
+            let local = host.stack.udp_local_addr(id).unwrap();
+            let packet = host.transmit().unwrap();
+            assert_eq!(packet[packet.len() - 2..], local.port().to_be_bytes());
+            let (ready, state) = host.stack.udp_next_event().unwrap();
+            assert_eq!(ready, id);
+            assert!(state.send_capacity.is_some());
+        }
+        assert_eq!(host.stack.udp_next_event(), None);
+        assert_eq!(host.transmit(), None);
+    });
+    assert_eq!(calls, 0);
+}

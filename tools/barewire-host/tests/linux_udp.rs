@@ -163,7 +163,12 @@ fn queued_burst_survives_a_lost_arp_reply() {
         link.stack.receive(link.start.elapsed(), link.interface, retry),
         Ok(Received::Handled)
     );
+    assert_eq!(link.stack.udp_next_event(), None);
     assert_eq!(link.flush(), 32);
+    let (ready, state) = link.stack.udp_next_event().unwrap();
+    assert_eq!(ready, socket);
+    assert!(state.send_capacity.is_some_and(|bytes| bytes >= 4));
+    assert_eq!(link.stack.udp_next_event(), None);
     for n in 0..32_u8 {
         let mut buffer = [0; 2];
         assert_eq!(linux.recv_from(&mut buffer).unwrap(), (1, SocketAddr::V4(local)));
@@ -330,17 +335,23 @@ fn concurrent_flows_keep_ports_and_payloads_separate() {
         let socket = link.stack.udp_bind(local).unwrap();
         link.stack.udp_connect(socket, peer).unwrap();
         linux.connect(local).unwrap();
-        pairs.push((port, linux, socket));
+        pairs.push((port, linux));
     }
 
+    // The shared pool can hold exactly one request or reply per flow
+    link.stack.set_udp_buffer_limits(pairs.len(), pairs.len() * 4);
     for sequence in 0..1024_u16 {
-        for (port, linux, _) in &pairs {
+        for (port, linux) in pairs.iter().rev() {
             linux.send(&message(*port, sequence)).unwrap();
         }
         for _ in &pairs {
             assert_eq!(link.receive(), Received::Handled);
         }
-        for &(port, _, socket) in pairs.iter().rev() {
+        for _ in &pairs {
+            let (socket, state) = link.stack.udp_next_event().unwrap();
+            assert!(state.readable);
+            assert_eq!(state.send_capacity, None);
+            let port = link.stack.udp_local_addr(socket).unwrap().port();
             let request = link.stack.udp_recv(socket).unwrap().unwrap();
             assert_eq!(request.payload, message(port, sequence));
             let mut reply = [0; 4];
@@ -348,8 +359,9 @@ fn concurrent_flows_keep_ports_and_payloads_separate() {
             reply.reverse();
             link.stack.udp_send(socket, &reply).unwrap();
         }
+        assert_eq!(link.stack.udp_next_event(), None);
         assert_eq!(link.flush(), pairs.len());
-        for (port, linux, _) in &pairs {
+        for (port, linux) in &pairs {
             let mut bytes = [0; 5];
             let len = linux.recv(&mut bytes).unwrap();
             let mut expected = message(*port, sequence);

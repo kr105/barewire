@@ -23,7 +23,7 @@ impl Interface {
         now: Duration,
         routes: InterfaceRoutes<'_>,
         frame: &Frame<&[u8]>,
-        has_sends: impl FnOnce(Ipv4Addr) -> bool,
+        resolve_udp: impl FnOnce(Ipv4Addr) -> bool,
     ) -> Result<(), DropReason> {
         if frame.destination() != self.config.mac && !frame.destination().is_broadcast() {
             return Err(DropReason::NotForUs);
@@ -46,8 +46,8 @@ impl Interface {
         };
         // Even a request for another host can complete our lookup (RFC 826)
         if change == Confirmation::Resolved {
-            if has_sends(sender_ip) {
-                self.neighbors.schedule_udp(sender_ip);
+            if resolve_udp(sender_ip) {
+                self.neighbors.pin_udp(sender_ip);
             }
             if let Some(reply) = self.replies.resolve(sender_ip) {
                 write_header(reply, sender_mac, self.config.mac, EtherType::IPV4)?;

@@ -6,7 +6,7 @@ use core::time::Duration;
 use barewire_packet::MacAddress;
 use hashbrown::HashMap;
 
-use crate::Seed;
+use crate::{Seed, table_list};
 
 /// How long a neighbor has to answer before it is asked for again
 ///
@@ -47,8 +47,6 @@ pub(crate) struct Neighbors {
     ready: List,
     /// Outstanding requests in send order, all with the same timeout
     waiting: List,
-    /// Neighbors with a usable MAC and queued UDP sends
-    udp_ready: List,
     /// How many neighbors fit the table
     max: usize,
     /// How long a neighbor is used without confirming it again
@@ -56,6 +54,8 @@ pub(crate) struct Neighbors {
 }
 
 type Table = HashMap<Ipv4Addr, Neighbor, Seed>;
+type List = table_list::List<Ipv4Addr, Neighbor>;
+type Links = table_list::Links<Ipv4Addr>;
 
 /// A neighbor: one that is known, one that is asked for, or both, while it is
 /// confirmed
@@ -72,7 +72,7 @@ struct Neighbor {
     /// Its links in the queue selected by `lookup`
     queue_links: Option<Links>,
     /// Independent of ARP retries because a MAC stays usable during reconfirmation
-    udp_links: Option<Links>,
+    pinned_by_udp: bool,
 }
 
 /// Which queue holds a neighbor and how many requests have gone out
@@ -93,7 +93,6 @@ impl Neighbors {
             candidates: List::new(|neighbor| &mut neighbor.queue_links),
             ready: List::new(|neighbor| &mut neighbor.queue_links),
             waiting: List::new(|neighbor| &mut neighbor.queue_links),
-            udp_ready: List::new(|neighbor| &mut neighbor.udp_links),
             max,
             confirm_after,
         }
@@ -140,31 +139,28 @@ impl Neighbors {
         }
     }
 
-    /// Gives a resolved hop a turn without delaying sends already waiting there
-    pub(crate) fn schedule_udp(&mut self, ip: Ipv4Addr) {
-        if self.table[&ip].udp_links.is_none() {
-            self.udp_ready.put_last(&mut self.table, ip);
+    /// Keeps a resolved neighbor in the table until its last UDP send leaves
+    pub(crate) fn pin_udp(&mut self, ip: Ipv4Addr) {
+        if let Some(neighbor) = self.table.get_mut(&ip) {
+            neighbor.pinned_by_udp = true;
         }
     }
 
-    /// Removes a drained hop and reports whether it was ready to transmit
-    pub(crate) fn unschedule_udp(&mut self, ip: Ipv4Addr) -> bool {
-        self.udp_ready.remove(&mut self.table, ip)
+    /// Releases a resolved neighbor and cancels an unused lookup
+    pub(crate) fn udp_drained(&mut self, ip: Ipv4Addr, echo_pending: bool) {
+        if let Some(neighbor) = self.table.get_mut(&ip) {
+            neighbor.pinned_by_udp = false;
+        }
+        if !echo_pending {
+            self.cancel_lookup(ip);
+        }
     }
 
-    pub(crate) fn has_ready_udp(&self) -> bool {
-        self.udp_ready.first.is_some()
-    }
-
-    /// Selects the next hop in turn and checks its MAC at transmission time
-    pub(crate) fn next_udp(&mut self, now: Duration) -> Option<(Ipv4Addr, MacAddress)> {
-        let ip = self.udp_ready.first?;
+    /// Checks the MAC again at transmission time
+    pub(crate) fn udp_mac(&mut self, now: Duration, ip: Ipv4Addr) -> Option<MacAddress> {
         let (mac, at) = self.table.get(&ip)?.known?;
         self.reconfirm_if_old(now, ip, at);
-        if self.udp_ready.last != Some(ip) {
-            self.udp_ready.put_last(&mut self.table, ip);
-        }
-        Some((ip, mac))
+        Some(mac)
     }
 
     /// Updates a neighbor's MAC and reports whether packets can now leave
@@ -216,7 +212,6 @@ impl Neighbors {
     pub(crate) fn forget(&mut self, ip: Ipv4Addr) {
         self.canceled.remove(&mut self.table, ip);
         self.passive.remove(&mut self.table, ip);
-        self.udp_ready.remove(&mut self.table, ip);
         self.remove_from_queue(ip);
         self.table.remove(&ip);
     }
@@ -298,7 +293,7 @@ impl Neighbors {
             if !self.is_old(at, now) {
                 break;
             }
-            if neighbor.udp_links.is_none() {
+            if !neighbor.pinned_by_udp {
                 return Some(ip);
             }
             next = neighbor.queue_links.as_ref()?.next;
@@ -376,7 +371,7 @@ impl Neighbors {
             canceled_links: None,
             passive_links: None,
             queue_links: None,
-            udp_links: None,
+            pinned_by_udp: false,
         };
         self.table.insert(ip, neighbor);
         if mac.is_some() {
@@ -386,68 +381,5 @@ impl Neighbors {
             self.ready.put_last(&mut self.table, ip);
         }
         Ok(())
-    }
-}
-
-/// A doubly linked list of neighbors in the table
-///
-/// Each neighbor knows the one before it and the one after it in the list. So
-/// adding or removing one touches only those two, and the list takes no memory
-/// of its own.
-struct List {
-    first: Option<Ipv4Addr>,
-    last: Option<Ipv4Addr>,
-    /// Selects the neighbor's links used by this list
-    links: fn(&mut Neighbor) -> &mut Option<Links>,
-}
-
-/// The neighbors before and after another in a list
-#[derive(Default)]
-struct Links {
-    previous: Option<Ipv4Addr>,
-    next: Option<Ipv4Addr>,
-}
-
-impl List {
-    /// Creates an empty list
-    const fn new(links: fn(&mut Neighbor) -> &mut Option<Links>) -> Self {
-        Self {
-            first: None,
-            last: None,
-            links,
-        }
-    }
-
-    /// Puts a neighbor last, wherever it was
-    fn put_last(&mut self, table: &mut Table, ip: Ipv4Addr) {
-        self.remove(table, ip);
-        self.join(table, self.last, Some(ip));
-        self.join(table, Some(ip), None);
-    }
-
-    /// Removes a neighbor and reports whether it was in the list
-    fn remove(&mut self, table: &mut Table, ip: Ipv4Addr) -> bool {
-        let neighbor = table.get_mut(&ip);
-        let links = neighbor.and_then(|neighbor| (self.links)(neighbor).take());
-        let Some(Links { previous, next }) = links else {
-            return false;
-        };
-        self.join(table, previous, next);
-        true
-    }
-
-    /// Puts `next` right after `previous`
-    ///
-    /// If `previous` is `None`, `next` becomes the first of the list. If `next`
-    /// is `None`, `previous` becomes the last.
-    fn join(&mut self, table: &mut Table, previous: Option<Ipv4Addr>, next: Option<Ipv4Addr>) {
-        match previous.and_then(|ip| table.get_mut(&ip)) {
-            Some(neighbor) => (self.links)(neighbor).get_or_insert_default().next = next,
-            None => self.first = next,
-        }
-        match next.and_then(|ip| table.get_mut(&ip)) {
-            Some(neighbor) => (self.links)(neighbor).get_or_insert_default().previous = previous,
-            None => self.last = previous,
-        }
     }
 }

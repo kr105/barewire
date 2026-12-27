@@ -100,12 +100,13 @@ impl Interface {
         Ok(true)
     }
 
-    /// Schedules UDP for a known hop or starts ARP to resolve it
-    pub(crate) fn prepare_udp_send(&mut self, now: Duration, ip: Ipv4Addr) -> Result<(), InsertError> {
-        if self.neighbors.find(now, ip)?.is_some() {
-            self.neighbors.schedule_udp(ip);
+    /// Starts ARP if necessary and reports whether the hop is ready for UDP
+    pub(crate) fn prepare_udp_send(&mut self, now: Duration, ip: Ipv4Addr) -> Result<bool, InsertError> {
+        let ready = self.neighbors.find(now, ip)?.is_some();
+        if ready {
+            self.neighbors.pin_udp(ip);
         }
-        Ok(())
+        Ok(ready)
     }
 
     /// Returns the maximum packet length without the Ethernet header
@@ -131,14 +132,9 @@ impl Interface {
         self.counters.drops.reconfigured += dropped as u64;
     }
 
-    /// Stops scheduling a drained hop and cancels any lookup unused by echoes
+    /// Releases a drained hop without interrupting ARP for an echo
     pub(crate) fn udp_drained(&mut self, ip: Ipv4Addr) {
-        if self.neighbors.unschedule_udp(ip) {
-            return;
-        }
-        if !self.replies.has_pending(ip) {
-            self.neighbors.cancel_lookup(ip);
-        }
+        self.neighbors.udp_drained(ip, self.replies.has_pending(ip));
     }
 
     /// Forgets a neighbor whose address is now the stack's, and drops the
@@ -174,7 +170,7 @@ impl Interface {
         now: Duration,
         routes: InterfaceRoutes<'_>,
         bytes: &'a [u8],
-        has_sends: impl FnOnce(Ipv4Addr) -> bool,
+        resolve_udp: impl FnOnce(Ipv4Addr) -> bool,
     ) -> Result<Option<&'a [u8]>, DropReason> {
         let frame = Frame::new(bytes)?;
         if frame.source().is_multicast() {
@@ -182,7 +178,7 @@ impl Interface {
         }
         match frame.ethertype() {
             EtherType::ARP => {
-                self.handle_arp(now, routes, &frame, has_sends)?;
+                self.handle_arp(now, routes, &frame, resolve_udp)?;
                 Ok(None) // nothing is left for the stack
             }
             EtherType::IPV4 => {
@@ -227,8 +223,8 @@ impl Interface {
         now: Duration,
         routes: InterfaceRoutes<'_>,
         buffer: &mut [u8],
+        udp_ready: bool,
     ) -> Option<Result<usize, BufferTooShort>> {
-        let udp_ready = self.neighbors.has_ready_udp();
         if self.udp_turn && udp_ready {
             return None;
         }
@@ -244,10 +240,10 @@ impl Interface {
         Some(reply)
     }
 
-    /// Gives UDP a turn and returns the next hop and its current MAC
-    pub(crate) fn next_udp(&mut self, now: Duration) -> Option<(Ipv4Addr, MacAddress)> {
+    /// Gives UDP a turn and returns the current MAC of the selected hop
+    pub(crate) fn start_udp_turn(&mut self, now: Duration, ip: Ipv4Addr) -> Option<MacAddress> {
         self.udp_turn = false;
-        self.neighbors.next_udp(now)
+        self.neighbors.udp_mac(now, ip)
     }
 
     /// Writes the Ethernet header and lends exactly the requested IPv4 packet
@@ -276,8 +272,8 @@ impl Interface {
     }
 
     /// Returns when a reply or datagram is ready or an ARP timer is due
-    pub(crate) fn next_deadline(&self) -> Option<Duration> {
-        if self.replies.has_ready() || self.neighbors.has_ready_udp() {
+    pub(crate) fn next_deadline(&self, udp_ready: bool) -> Option<Duration> {
+        if self.replies.has_ready() || udp_ready {
             return Some(Duration::ZERO); // now
         }
         self.neighbors.next_deadline()

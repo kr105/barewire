@@ -55,10 +55,14 @@ fn main() -> Result<(), Error> {
         assert_eq!(&frame[12..14], &[0x08, 0x06]);
     }
 
-    // Drain the queue after feeding received frames to the stack
-    while let Some(datagram) = stack.udp_recv(socket)? {
-        assert_eq!(datagram.source, peer);
-        assert_eq!(datagram.destination.port(), local.port());
+    // A single notification can cover several datagrams
+    while let Some((ready, state)) = stack.udp_next_event() {
+        if state.readable {
+            while let Some(datagram) = stack.udp_recv(ready)? {
+                assert_eq!(datagram.source, peer);
+                assert_eq!(datagram.destination.port(), local.port());
+            }
+        }
     }
 
     stack.udp_disconnect(socket)?;
@@ -67,12 +71,38 @@ fn main() -> Result<(), Error> {
 }
 ```
 
-Each socket queues up to 32 datagrams in each direction by default.
-Change these limits with `udp_set_receive_limit` and `udp_set_send_limit`.
-A full receive queue drops new arrivals. A full send queue returns
-`Error::SendQueueFull`. Lowering a limit keeps the datagrams already
-queued. Closing the socket discards both queues and returns their buffers
-to the stack for reuse.
+## UDP limits and readiness
+
+Each queue has a datagram limit and a payload byte limit. An empty
+datagram uses one slot. The shared limits cover all sockets in both
+directions, including sends waiting for ARP.
+
+| Queue | Default | How to change it |
+| --- | --- | --- |
+| Receive | 32 datagrams, 256 KiB | `udp_set_receive_limit`, `udp_set_receive_byte_limit` |
+| Send | 32 datagrams, 256 KiB | `udp_set_send_limit`, `udp_set_send_byte_limit` |
+| Shared | 16,384 datagrams, 16 MiB | `set_udp_buffer_limits` |
+
+At a socket limit an arrival is dropped with `DropReason::UdpQueueFull`
+or a send returns `Error::SendQueueFull`. At a shared limit the reasons
+are `DropReason::UdpBufferFull` and `Error::UdpBufferFull`. Lowering a
+limit preserves queued datagrams. Closing a socket discards its queues,
+releases their space and cancels its notifications. After lowering the
+shared byte limit, the stack releases excess buffers as queues drain.
+Reading through `Ok(None)` lets it release the last borrowed payload too.
+
+Use `udp_readiness(socket)` to check one socket, or call `udp_next_event()`
+until it returns `None` to find sockets with work. Both report the current
+state. A notification can cover both directions.
+
+- When `readable` becomes true, drain `udp_recv` until it returns `Ok(None)`.
+  A queue that stays readable generates no further read notifications.
+- After either queue limit refuses a send, the stack signals once when
+  the last refused payload fits again. A successful send cancels the wait.
+  `send_capacity` gives the largest payload allowed by the limits and IPv4.
+  `None` means even an empty datagram would be refused. `Some(0)` allows an
+  empty one. Space is shared and can change before a retry. The send still
+  checks the route, MTU, neighbor table and available memory.
 
 The stack counts drops on the receiving interface. This includes datagrams
 with a bad checksum, no bound socket, a mismatched peer or a full queue.
@@ -90,10 +120,12 @@ the buffer. Allow 14 bytes for Ethernet plus the interface MTU. A frame
 that does not fit is dropped and counted in `drops.buffer_too_short`.
 The same call can still return a smaller frame.
 
-Datagrams for the same next hop on one interface leave in send order.
-Ready hops take turns, so a datagram waiting for ARP does not block a
-later send to another hop. A queued send keeps its resolved neighbor
-in the table and uses its latest MAC address at transmission time.
+On each interface, ready sockets take turns sending one datagram each,
+even through a shared gateway. A socket sends in order to each next hop.
+While one hop waits for ARP, later datagrams to other hops can leave.
+Queued sends keep their resolved neighbors in the table and use the latest
+MAC address at transmission time. UDP alternates with replies and ARP
+requests whenever both have work.
 
 ## Waiting for ARP
 

@@ -127,8 +127,10 @@ fn closing_invalidates_every_copy_even_after_rebinding() {
     assert_eq!(stack.udp_connect(old, PEER), Err(Error::UnknownSocket));
     assert_eq!(stack.udp_disconnect(old), Err(Error::UnknownSocket));
     assert_eq!(stack.udp_set_receive_limit(old, 0), Err(Error::UnknownSocket));
+    assert_eq!(stack.udp_set_receive_byte_limit(old, 0), Err(Error::UnknownSocket));
     assert_eq!(stack.udp_recv(old), Err(Error::UnknownSocket));
     assert_eq!(stack.udp_set_send_limit(old, 0), Err(Error::UnknownSocket));
+    assert_eq!(stack.udp_set_send_byte_limit(old, 0), Err(Error::UnknownSocket));
     assert_eq!(stack.udp_send(old, b""), Err(Error::UnknownSocket));
     assert_eq!(stack.udp_send_to(old, PEER, b""), Err(Error::UnknownSocket));
     assert_eq!(stack.udp_close(old), Err(Error::UnknownSocket));
@@ -564,7 +566,7 @@ fn a_ready_send_keeps_its_neighbor_and_uses_the_latest_mac() {
 }
 
 #[test]
-fn ready_hops_take_turns_with_replies_and_send_in_order_per_hop() {
+fn sockets_take_turns_with_replies_and_skip_hops_waiting_for_arp() {
     let (mut stack, id) = stack_with_peer(CONFIG);
     let first = stack.udp_bind(LOCAL).unwrap();
     let second = stack.udp_bind(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, 8081)).unwrap();
@@ -581,9 +583,9 @@ fn ready_hops_take_turns_with_replies_and_send_in_order_per_hop() {
     }
     for (payload, hop, port) in [
         (b"a", PEER_MAC, 8080),
-        (b"b", mac, 8081),
         (b"c", PEER_MAC, 8081),
         (b"d", mac, 8080),
+        (b"b", mac, 8081),
     ] {
         assert_eq!(transmit(&mut stack, id).unwrap(), ECHO_REPLY);
         let frame = transmit(&mut stack, id).unwrap();
@@ -670,7 +672,10 @@ fn an_arp_timeout_releases_echo_and_udp_slots_without_losing_ready_datagrams() {
     }
     stack.udp_send_to(socket, other, b"next").unwrap();
     assert_eq!(stack.udp_send_to(socket, other, b""), Err(Error::SendQueueFull));
+    assert_eq!(stack.udp_next_event(), None);
     let now = SECOND * 3;
+    stack.advance_time(now);
+    assert_eq!(stack.udp_next_event().unwrap().0, socket);
     assert_eq!(sent_payload(&transmit_at(now, &mut stack, id).unwrap()), b"next");
     assert_eq!(stack.counters(id).unwrap().drops.arp_timeout, 3);
     assert_eq!(stack.next_deadline(), None);
@@ -703,16 +708,25 @@ fn route_changes_drop_only_sends_whose_selected_path_changed() {
     stack.add_route(first, Ipv4Addr::UNSPECIFIED, 0, Some(PEER_IP)).unwrap();
     let wildcard = stack.udp_bind(ANY).unwrap();
     let bound = stack.udp_bind(SocketAddrV4::new(IP, 8081)).unwrap();
+    stack.set_udp_buffer_limits(4, 26);
     stack.udp_send_to(wildcard, PEER, b"before").unwrap();
     stack.udp_send_to(wildcard, remote, b"redirected").unwrap();
     stack.udp_send_to(wildcard, PEER, b"after").unwrap();
     stack.udp_send_to(bound, remote, b"bound").unwrap();
+    assert_eq!(
+        stack.udp_send_to(wildcard, remote, b"new route"),
+        Err(Error::UdpBufferFull)
+    );
+    assert_eq!(stack.udp_next_event(), None);
     assert_eq!(receive(&mut stack, first, &ping_from(far)), Received::Handled);
     assert_eq!(transmit(&mut stack, first).unwrap(), ASK);
 
     stack.add_route(second, far, 32, Some(gateway)).unwrap();
     assert_eq!(stack.counters(first).unwrap().drops.reconfigured, 1);
     assert_eq!(stack.counters(second).unwrap().drops.reconfigured, 0);
+    let (ready, state) = stack.udp_next_event().unwrap();
+    assert_eq!(ready, wildcard);
+    assert_eq!(state.send_capacity, Some(10));
     stack.udp_send_to(wildcard, remote, b"new route").unwrap();
     stack.configure_interface(second, CONFIG).unwrap();
     stack.add_route(second, far, 32, Some(gateway)).unwrap();
@@ -746,6 +760,7 @@ fn a_full_neighbor_table_rejects_only_sends_to_new_hops() {
     });
     let socket = stack.udp_bind(LOCAL).unwrap();
     stack.udp_set_send_limit(socket, 2).unwrap();
+    stack.set_udp_buffer_limits(2, 11);
     stack.udp_send_to(socket, PEER, b"first").unwrap();
     let other = SocketAddrV4::new(Ipv4Addr::new(10, 77, 0, 3), 8000);
     assert_eq!(
@@ -912,4 +927,226 @@ fn reopening_does_not_repeat_an_arp_request_within_one_second() {
         assert_eq!(transmit_at(SECOND * n, &mut stack, id).unwrap(), ASK);
     }
     assert_eq!(stack.counters(id).unwrap().drops.arp_timeout, 0);
+}
+
+#[test]
+fn shared_limits_cover_both_directions_and_empty_datagrams() {
+    let (mut stack, id) = new_stack(CONFIG);
+    let reader = stack.udp_bind(ANY).unwrap();
+    let writer = stack.udp_bind(SocketAddrV4::new(IP, 8081)).unwrap();
+    stack.set_udp_buffer_limits(3, 5);
+    stack.udp_set_receive_byte_limit(reader, 3).unwrap();
+    stack.udp_set_send_byte_limit(writer, 2).unwrap();
+    let incoming = frame(PEER, LOCAL, b"abc");
+    let empty = frame(PEER, LOCAL, b"");
+    assert_eq!(receive(&mut stack, id, &incoming), Received::Handled);
+    assert_eq!(
+        receive(&mut stack, id, &incoming),
+        Received::Dropped(DropReason::UdpQueueFull)
+    );
+    assert_eq!(stack.udp_send_to(writer, PEER, b"xyz"), Err(Error::SendQueueFull));
+    assert_eq!(stack.next_deadline(), None);
+    stack.udp_send_to(writer, PEER, b"xy").unwrap();
+    assert_eq!(receive(&mut stack, id, &empty), Received::Handled);
+    assert_eq!(
+        receive(&mut stack, id, &empty),
+        Received::Dropped(DropReason::UdpBufferFull)
+    );
+    assert_eq!(stack.udp_send_to(writer, PEER, b""), Err(Error::UdpBufferFull));
+    assert_eq!(stack.counters(id).unwrap().drops.udp_buffer_full, 1);
+
+    stack.set_udp_buffer_limits(3, 1);
+    stack.udp_set_receive_byte_limit(reader, 0).unwrap();
+    stack.udp_set_send_byte_limit(writer, 0).unwrap();
+    assert_eq!(stack.udp_recv(reader).unwrap().unwrap().payload, b"abc");
+    assert_eq!(stack.udp_readiness(reader).unwrap().send_capacity, None);
+    let answer = arp(Operation::REPLY, PEER_MAC, PEER_IP, IP);
+    assert_eq!(receive(&mut stack, id, &answer), Received::Handled);
+    assert_eq!(sent_payload(&transmit(&mut stack, id).unwrap()), b"xy");
+    assert_eq!(stack.udp_readiness(writer).unwrap().send_capacity, Some(0));
+    stack.udp_send_to(writer, PEER, b"").unwrap();
+    assert_eq!(stack.udp_recv(reader).unwrap().unwrap().payload, b"");
+    assert_eq!(
+        receive(&mut stack, id, &incoming),
+        Received::Dropped(DropReason::UdpQueueFull)
+    );
+}
+
+#[test]
+fn events_coalesce_and_follow_the_last_refused_payload_across_sockets() {
+    let (mut stack, id) = stack_with_peer(CONFIG);
+    let reader = stack.udp_bind(ANY).unwrap();
+    let writer = stack.udp_bind(SocketAddrV4::new(IP, 8081)).unwrap();
+    stack.set_udp_buffer_limits(4, 7);
+    assert_eq!(stack.udp_next_event(), None);
+    for payload in [b"a".as_slice(), b"bcde"] {
+        assert_eq!(receive(&mut stack, id, &frame(PEER, LOCAL, payload)), Received::Handled);
+    }
+    assert_eq!(stack.udp_send_to(writer, PEER, b"123"), Err(Error::UdpBufferFull));
+    assert_eq!(stack.udp_send_to(writer, PEER, b"1234"), Err(Error::UdpBufferFull));
+    let (ready, state) = stack.udp_next_event().unwrap();
+    assert_eq!(ready, reader);
+    assert!(state.readable);
+    assert_eq!(state.send_capacity, Some(2));
+    assert_eq!(stack.udp_next_event(), None);
+    assert_eq!(stack.udp_recv(reader).unwrap().unwrap().payload, b"a");
+    assert_eq!(stack.udp_next_event(), None);
+    stack.udp_close(reader).unwrap();
+    assert_eq!(
+        stack.udp_next_event(),
+        Some((writer, stack.udp_readiness(writer).unwrap()))
+    );
+    assert_eq!(stack.udp_next_event(), None);
+
+    stack.udp_set_send_limit(writer, 0).unwrap();
+    assert_eq!(stack.udp_send_to(writer, PEER, b""), Err(Error::SendQueueFull));
+    stack.udp_set_send_limit(writer, 1).unwrap();
+    assert_eq!(stack.udp_next_event().unwrap().0, writer);
+    stack.udp_send_to(writer, PEER, b"x").unwrap();
+    assert_eq!(stack.udp_send_to(writer, PEER, b"y"), Err(Error::SendQueueFull));
+    assert_eq!(stack.udp_next_event(), None);
+    assert_eq!(sent_payload(&transmit(&mut stack, id).unwrap()), b"x");
+    assert_eq!(stack.udp_next_event().unwrap().0, writer);
+    assert_eq!(stack.udp_next_event(), None);
+}
+
+#[test]
+fn reading_before_poll_or_rebinding_cancels_stale_events() {
+    let (mut stack, id) = new_stack(CONFIG);
+    let socket = stack.udp_bind(LOCAL).unwrap();
+    let empty = frame(PEER, LOCAL, b"");
+    assert_eq!(receive(&mut stack, id, &empty), Received::Handled);
+    assert_eq!(stack.udp_recv(socket).unwrap().unwrap().payload, b"");
+    assert_eq!(stack.udp_next_event(), None);
+    assert_eq!(receive(&mut stack, id, &empty), Received::Handled);
+    stack.set_udp_buffer_limits(1, 0);
+    assert_eq!(stack.udp_send_to(socket, PEER, b""), Err(Error::UdpBufferFull));
+    assert_eq!(stack.next_deadline(), None);
+    stack.udp_close(socket).unwrap();
+    let current = stack.udp_bind(LOCAL).unwrap();
+    assert_eq!(stack.udp_readiness(socket), Err(Error::UnknownSocket));
+    assert_eq!(stack.udp_next_event(), None);
+    assert_eq!(receive(&mut stack, id, &empty), Received::Handled);
+    let (ready, state) = stack.udp_next_event().unwrap();
+    assert_eq!(ready, current);
+    assert!(state.readable);
+    assert_eq!(state.send_capacity, None);
+    assert_eq!(stack.udp_next_event(), None);
+}
+
+#[test]
+fn sockets_sharing_a_gateway_take_one_turn_each_after_arp() {
+    let (mut stack, id) = new_stack(CONFIG);
+    stack.add_route(id, Ipv4Addr::UNSPECIFIED, 0, Some(PEER_IP)).unwrap();
+    let a = stack.udp_bind(ANY).unwrap();
+    let b = stack.udp_bind(SocketAddrV4::new(IP, 8081)).unwrap();
+    let c = stack.udp_bind(SocketAddrV4::new(IP, 8082)).unwrap();
+    for (socket, byte) in [(a, 1), (a, 2), (a, 3), (b, 4), (b, 5), (c, 6)] {
+        let remote = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, byte), 9000);
+        stack.udp_send_to(socket, remote, &[byte]).unwrap();
+    }
+    assert_eq!(transmit(&mut stack, id).unwrap(), ASK);
+    let answer = arp(Operation::REPLY, PEER_MAC, PEER_IP, IP);
+    assert_eq!(receive(&mut stack, id, &answer), Received::Handled);
+    for byte in [1, 4, 6, 2, 5, 3] {
+        let packet = transmit(&mut stack, id).unwrap();
+        assert_eq!(sent_payload(&packet), &[byte]);
+        assert_eq!(packet[30..34], [192, 0, 2, byte]);
+    }
+    assert_eq!(stack.next_deadline(), None);
+}
+
+#[test]
+fn failed_reconfirmation_retires_ready_turns_and_releases_the_shared_budget() {
+    let (mut stack, id) = stack_with_peer(CONFIG);
+    let a = stack.udp_bind(ANY).unwrap();
+    let b = stack.udp_bind(SocketAddrV4::new(IP, 8081)).unwrap();
+    let now = CONFIG.confirm_neighbors_after;
+    stack.advance_time(now);
+    stack.set_udp_buffer_limits(8, 8);
+    for byte in 0..8 {
+        let socket = if byte % 2 == 0 { a } else { b };
+        stack.udp_send_to(socket, PEER, &[byte]).unwrap();
+    }
+
+    // The old MAC remains usable between reconfirmation attempts
+    for byte in 0..3_u8 {
+        let at = now + SECOND * u32::from(byte);
+        let request = transmit_at(at, &mut stack, id).unwrap();
+        assert_eq!(Frame::new(request).unwrap().ethertype(), EtherType::ARP);
+        assert_eq!(sent_payload(&transmit_at(at, &mut stack, id).unwrap()), &[byte]);
+    }
+    let expired = now + SECOND * 3;
+    stack.advance_time(expired);
+    assert_eq!(stack.counters(id).unwrap().drops.arp_timeout, 5);
+    assert_eq!(stack.next_deadline(), None);
+    assert_eq!(transmit_at(expired, &mut stack, id), None);
+    assert_eq!(stack.udp_readiness(a).unwrap().send_capacity, Some(8));
+    stack.udp_send_to(a, PEER, b"retry").unwrap();
+    assert_eq!(transmit_at(expired, &mut stack, id).unwrap(), ASK);
+}
+
+#[test]
+fn a_read_and_a_send_retry_share_one_event_and_a_smaller_send_cancels_the_wait() {
+    let (mut stack, id) = stack_with_peer(CONFIG);
+    let socket = stack.udp_bind(ANY).unwrap();
+    stack.udp_connect(socket, PEER).unwrap();
+    stack.udp_set_send_byte_limit(socket, 1).unwrap();
+    assert_eq!(stack.udp_send(socket, b"ab"), Err(Error::SendQueueFull));
+    assert_eq!(stack.udp_next_event(), None);
+    stack.udp_set_send_byte_limit(socket, 2).unwrap();
+    let (ready, state) = stack.udp_next_event().unwrap();
+    assert_eq!(ready, socket);
+    assert_eq!(state.send_capacity, Some(2));
+    assert!(!state.readable);
+
+    assert_eq!(stack.udp_send(socket, b"abc"), Err(Error::SendQueueFull));
+    assert_eq!(receive(&mut stack, id, &frame(PEER, LOCAL, b"hi")), Received::Handled);
+    stack.udp_set_send_byte_limit(socket, 3).unwrap();
+    let (ready, state) = stack.udp_next_event().unwrap();
+    assert_eq!(ready, socket);
+    assert_eq!(state.send_capacity, Some(3));
+    assert!(state.readable);
+    assert_eq!(stack.udp_next_event(), None);
+    assert_eq!(stack.udp_recv(socket).unwrap().unwrap().payload, b"hi");
+
+    assert_eq!(stack.udp_send(socket, b"abcd"), Err(Error::SendQueueFull));
+    stack.udp_send(socket, b"a").unwrap();
+    stack.udp_set_send_byte_limit(socket, 5).unwrap();
+    assert_eq!(stack.udp_next_event(), None);
+}
+
+#[test]
+fn writers_follow_both_limits_when_a_wait_changes_or_a_socket_closes() {
+    let (mut stack, _) = new_stack(CONFIG);
+    stack.set_udp_buffer_limits(1, 0);
+    let mut writers = Vec::new();
+    for (port, bytes) in (8080..).zip([7, 2, 4, 6, 3, 5, 1]) {
+        let socket = stack.udp_bind(SocketAddrV4::new(IP, port)).unwrap();
+        assert_eq!(
+            stack.udp_send_to(socket, PEER, &[0; 7][..bytes]),
+            Err(Error::UdpBufferFull)
+        );
+        writers.push(socket);
+    }
+    stack.udp_close(writers[1]).unwrap();
+    stack.udp_set_send_byte_limit(writers[6], 0).unwrap();
+    assert_eq!(stack.udp_send_to(writers[0], PEER, b"ab"), Err(Error::UdpBufferFull));
+
+    // Only the writers whose payload fits in both queues should wake up
+    for (limit, socket) in [
+        (2, writers[0]),
+        (3, writers[4]),
+        (4, writers[2]),
+        (5, writers[5]),
+        (6, writers[3]),
+    ] {
+        stack.set_udp_buffer_limits(1, limit);
+        assert_eq!(stack.udp_next_event().unwrap().0, socket);
+        assert_eq!(stack.udp_next_event(), None);
+    }
+    stack.udp_set_send_byte_limit(writers[6], 1).unwrap();
+    assert_eq!(stack.udp_next_event().unwrap().0, writers[6]);
+    assert_eq!(stack.udp_next_event(), None);
+    assert_eq!(stack.next_deadline(), None);
 }

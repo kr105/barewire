@@ -12,7 +12,7 @@ use crate::{Error, Seed};
 mod ipv4;
 mod udp;
 
-pub use udp::{UdpDatagram, UdpSocketId};
+pub use udp::{UdpDatagram, UdpReadiness, UdpSocketId};
 
 /// A network stack, with any number of interfaces
 ///
@@ -72,6 +72,7 @@ impl Stack {
     /// automatically. Call it before sending after an idle period so the
     /// stack can use the current age of cached neighbors
     pub fn advance_time(&mut self, now: Duration) {
+        self.udp.reclaim_read_buffer();
         // Only at the clock limit can an ARP response interval end as it starts
         if now == self.now && now != Duration::MAX {
             return;
@@ -256,7 +257,7 @@ impl Stack {
     pub fn receive(&mut self, now: Duration, id: InterfaceId, frame: &[u8]) -> Result<Received, Error> {
         self.interfaces.get(id.0).ok_or(Error::UnknownInterface)?;
         self.advance_time(now);
-        let incoming = self.interfaces[id.0].receive(now, self.routes.of(id), frame, |ip| self.udp.has_sends(id, ip));
+        let incoming = self.interfaces[id.0].receive(now, self.routes.of(id), frame, |ip| self.udp.resolve(id, ip));
         let handled = match incoming {
             Ok(Some(packet)) => self.receive_ipv4(now, id, packet),
             Ok(None) => Ok(()),
@@ -269,8 +270,9 @@ impl Stack {
     /// `buffer`, and returns its length
     ///
     /// Ready UDP datagrams alternate with replies and ARP requests. At most
-    /// four replies precede a due ARP request. UDP sends to the same next hop
-    /// leave in order. Other hops can transmit while one waits for ARP
+    /// four replies precede a due ARP request. Ready sockets take turns on
+    /// each interface. Each socket sends in order per hop and can use
+    /// other hops while one waits for ARP
     ///
     /// Returns `Ok(None)` if there is nothing to send. A buffer that fits the
     /// Ethernet header and the [`mtu`](InterfaceConfig::mtu) fits any frame:
@@ -284,17 +286,11 @@ impl Stack {
         self.advance_time(now);
         let interface = &mut self.interfaces[id.0];
         loop {
-            let result = if let Some(control) = interface.transmit_control(now, self.routes.of(id), buffer) {
+            let ready = self.udp.has_ready(id);
+            let result = if let Some(control) = interface.transmit_control(now, self.routes.of(id), buffer, ready) {
                 control
-            } else if let Some((ip, mac)) = interface.next_udp(now) {
-                let Some((datagram, last)) = self.udp.take_send(id, ip) else {
-                    interface.udp_drained(ip);
-                    continue;
-                };
-                if last {
-                    interface.udp_drained(ip);
-                }
-                ipv4::write_udp(interface, buffer, mac, datagram)
+            } else if let Some(datagram) = self.udp.transmit(id, interface, now, buffer) {
+                datagram
             } else {
                 return Ok(None);
             };
@@ -311,8 +307,11 @@ impl Stack {
     /// without producing a frame. Returns `None` if no work is scheduled
     #[must_use]
     pub fn next_deadline(&self) -> Option<Duration> {
-        let deadlines = self.interfaces.iter().filter_map(Interface::next_deadline);
-        deadlines.min()
+        self.interfaces
+            .iter()
+            .enumerate()
+            .filter_map(|(index, interface)| interface.next_deadline(self.udp.has_ready(InterfaceId(index))))
+            .min()
     }
 
     /// Returns what an interface has counted

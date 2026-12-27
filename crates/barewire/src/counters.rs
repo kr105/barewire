@@ -39,6 +39,8 @@ pub struct Drops {
     pub wrong_udp_peer: u64,
     /// UDP datagrams that arrived at a full receive queue
     pub udp_queue_full: u64,
+    /// UDP arrivals that exceeded a shared datagram or payload limit
+    pub udp_buffer_full: u64,
     /// Not answered, because no route reaches the destination
     pub no_route: u64,
     /// Echo replies that could not wait for ARP without taking the last slot
@@ -75,6 +77,7 @@ pub enum DropReason {
     NoUdpSocket,
     WrongUdpPeer,
     UdpQueueFull,
+    UdpBufferFull,
     NoRoute,
     UnknownNeighbor,
     NeighborTableFull,
@@ -125,6 +128,7 @@ impl Counters {
             DropReason::NoUdpSocket => &mut drops.no_udp_socket,
             DropReason::WrongUdpPeer => &mut drops.wrong_udp_peer,
             DropReason::UdpQueueFull => &mut drops.udp_queue_full,
+            DropReason::UdpBufferFull => &mut drops.udp_buffer_full,
             DropReason::NoRoute => &mut drops.no_route,
             DropReason::UnknownNeighbor => &mut drops.unknown_neighbor,
             DropReason::NeighborTableFull => &mut drops.neighbor_table_full,

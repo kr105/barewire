@@ -14,10 +14,11 @@ mod neighbors;
 mod replies;
 mod routes;
 mod stack;
+mod table_list;
 
 pub use counters::{Counters, DropReason, Drops};
 pub use interface::InterfaceConfig;
-pub use stack::{InterfaceId, Received, Stack, UdpDatagram, UdpSocketId};
+pub use stack::{InterfaceId, Received, Stack, UdpDatagram, UdpReadiness, UdpSocketId};
 
 /// The packet formats the stack reads and writes, re-exported so an
 /// integrator uses the same version the stack was built with
@@ -44,6 +45,8 @@ pub enum Error {
     DatagramTooLong,
     /// The socket cannot queue another outgoing datagram
     SendQueueFull,
+    /// The shared UDP datagram or payload limit would be exceeded
+    UdpBufferFull,
     /// The interface has no room to resolve another neighbor
     NeighborTableFull,
     /// The MTU is below the [IPv4 minimum](packet::ipv4::MIN_MTU)
@@ -67,6 +70,7 @@ impl fmt::Display for Error {
             Self::NoRoute => f.write_str("no route to destination"),
             Self::DatagramTooLong => f.write_str("datagram too long"),
             Self::SendQueueFull => f.write_str("send queue full"),
+            Self::UdpBufferFull => f.write_str("shared UDP buffer full"),
             Self::NeighborTableFull => f.write_str("neighbor table full"),
             Self::InvalidMtu => write!(f, "MTU must be at least {} bytes", packet::ipv4::MIN_MTU),
             Self::InvalidAddress => f.write_str("invalid address"),

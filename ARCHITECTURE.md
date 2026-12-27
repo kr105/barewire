@@ -183,10 +183,12 @@ wait(stack.next_deadline(), &device);
   the route again using the socket's binding. It discards a send if the
   selected interface, source or next hop changes. Reconfiguring an
   interface itself discards all sends on that interface.
-- **UDP sends to the same next hop leave in order.** Each interface keeps
-  a list of resolved neighbors with queued datagrams. They take turns
-  sending one datagram each. A queued datagram keeps its neighbor in
-  the table and uses the current MAC when the device lends a buffer.
+- **Ready UDP sockets take turns on each interface.** A socket gets one
+  datagram per turn, even if it uses several next hops or shares a gateway
+  with other sockets. Each socket sends in order per hop. Resolving ARP
+  makes the waiting datagrams ready without allocating. A queued datagram
+  keeps its neighbor in the table and uses the current MAC when the
+  device lends a buffer.
   The stack writes the Ethernet, IPv4 and UDP headers there and computes
   both checksums using the packet's endpoints, even through a gateway.
 - **Replies do not hold back the rest.** UDP alternates with replies and
@@ -250,16 +252,22 @@ the lock is never held while waiting.
 
 ## Memory and limits
 
-- **The heap holds what lives as long as a connection or a table entry**,
-  reserved when it is created and freed when it closes. Nothing is reserved
-  per packet: replies wait in slots reserved with their interface.
-- **A socket's buffers take memory only while they hold data.** They start
-  empty, grow up to the socket's limit, and give the memory back when the
-  data is read or acknowledged, so an idle connection costs only its state.
-  The memory comes in blocks that the instance keeps to use again, so this
-  does not reach the heap with every packet either. A datagram being
-  reassembled holds its fragments in the same blocks, under the same limit
-  as the buffers of the sockets.
+- **Connections and table entries own their state.** They reserve it on
+  creation and release it on close. Socket buffers grow as data arrives
+  and return space when data is read or acknowledged. Reassembly draws
+  on the same memory budget as socket buffers.
+- **Interfaces reserve reply slots when configured.** UDP sockets start
+  with empty queues. Each direction limits payload bytes and datagrams.
+  The instance also limits both totals across all UDP queues, so even
+  empty datagrams and sends waiting for ARP have a bound.
+- **UDP slots return to a shared pool.** Reading, transmitting, discarding
+  or closing releases space for other sockets. The stack reuses payload
+  allocations within the shared byte budget. Under pressure it releases
+  cached buffers and visits only live slots with spare capacity for
+  compaction. Lowering the budget preserves accepted data. As slots are
+  released, the pool returns allocations above the budget. A borrowed
+  payload stays valid until the caller returns to the stack. Queue
+  metadata and allocator overhead are separate from the payload budget.
 - **Lookups do not grow with the tables.** Finding a connection or a
   neighbor is a hash lookup, and a timer costs the same with ten connections
   or a million.
@@ -301,6 +309,13 @@ their replies: doing it outside would take the stack's routes and neighbors.
   and interface before copying the payload. A send to an explicit destination
   leaves the socket's peer unchanged. Changing the peer affects future
   calls and leaves both queues intact.
+- **UDP readiness is available by handle or by event.** A receive queue
+  signals when it becomes readable. After a queue limit refuses a send,
+  the socket signals when the payload fits again. Readers have a ready
+  list. A writer waits for space on its own socket before joining a
+  min-heap ordered by payload size. The smallest request tells the stack
+  whether any writer can use the available shared space. A single event
+  can report both directions.
 - **Closing does not wait.** Closing a UDP socket releases its binding and
   returns both queues' buffers to the stack. For TCP the stack sends what
   is left, ends the connection on its own and frees it.
