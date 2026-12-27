@@ -2,8 +2,8 @@
 
 Interfaces, neighbors, routes and sockets form one state machine that does
 no I/O. The stack uses `no_std` with `alloc`. It handles ARP, answers pings
-and receives UDP datagrams over IPv4. It can queue outgoing UDP datagrams.
-`Stack::transmit` does not yet emit UDP frames.
+and receives UDP datagrams over IPv4. It queues outgoing UDP datagrams
+and resolves their next hops. `Stack::transmit` does not yet emit UDP frames.
 
 ## UDP sockets
 
@@ -70,3 +70,35 @@ to the stack for reuse.
 The stack counts drops on the receiving interface. This includes datagrams
 with a bad checksum, no bound socket, a mismatched peer or a full queue.
 ICMP errors for closed ports are still pending.
+
+## Waiting for ARP
+
+UDP sends and echo replies share one lookup per interface and next hop.
+A send that needs a new neighbor when the table has no room returns
+`Error::NeighborTableFull` and leaves the queue intact.
+
+The stack starts at time zero. Both `receive` and `transmit` advance the
+clock and process ARP timers on all interfaces before handling a frame.
+Call `transmit` when `next_deadline` is due, even if no frame arrives.
+If the application wakes up to send after an idle period, call
+`stack.advance_time(now)` first so the send sees the current age of
+cached neighbors.
+
+While ARP is pending, the interface keeps the latest echo reply for that
+hop. A saved reply counts as `Received::Handled`. A newer one reuses its
+slot and increments `drops.echo_replaced`. The last free slot stays
+available for ready replies, including ARP. If only that slot is free,
+an echo that would need a new waiting slot is dropped with
+`DropReason::UnknownNeighbor`. With one slot the interface can still
+resolve neighbors and answer pings from known hosts.
+
+After three unanswered requests the stack releases the waiting packets
+and counts each in `drops.arp_timeout`. A route change discards UDP sends
+whose selected interface, source or next hop changes. Reconfiguring an
+interface discards its queued sends and replies. These drops count in
+`drops.reconfigured`.
+
+Closing a socket or changing routes cancels a lookup when its last
+waiting packet is removed. If a request just went out, the stack keeps
+its one-second interval so reopening the socket cannot immediately
+repeat it. Another neighbor can reuse the slot during that interval.

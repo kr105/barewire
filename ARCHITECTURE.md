@@ -152,19 +152,37 @@ wait(stack.next_deadline(), &device);
   after using a socket, if the stack says there is something to send.
 - **A reply that belongs to no connection waits in a slot.** An ARP reply,
   an echo reply, an ICMP error or a reset needs bytes of the frame that
-  asked for it, so it is written whole while that frame is lent, into one
-  of a few slots its interface reserves. Replies leave in the order they
-  were queued. The stack drops a reply if no slot is free, the neighbor
-  is unknown or the reply exceeds the MTU. An acknowledgement or an ARP
+  asked for it, so the stack copies what it needs into one of a few slots
+  its interface reserves. Replies leave in the order they become ready.
+  A reply must fit the MTU and have a slot. An acknowledgement or an ARP
   request needs no slot. The stack builds it from the connection's or
   neighbor's state when the device has room.
+- **Packets share an ARP lookup per interface and next hop.** While the
+  MAC is unknown, each socket keeps its accepted UDP datagrams. The
+  interface keeps the latest echo reply for that hop
+  ([RFC 1122, section 2.3.2.2](https://www.rfc-editor.org/rfc/rfc1122.html#section-2.3.2.2))
+  and leaves the last free slot for a ready reply, including an ARP
+  reply. Learning the MAC completes the echo's Ethernet header. If the
+  lookup expires, the stack finds the affected sends by next hop and
+  releases their buffers along with the pending echo. Closing a socket
+  or changing routes cancels the lookup once its last waiting packet
+  is gone. A canceled request can yield its slot immediately while still
+  limiting retries to the same neighbor for one second.
+- **The caller supplies the time.** `receive` and `transmit` run ARP
+  timers on all interfaces before handling frames. This frees expired
+  packets before an application can enqueue a response to an incoming
+  datagram. After an idle period, `advance_time` updates the clock and
+  runs the same timers without requiring a frame or a transmit buffer.
 - **An interface drops its queued replies when its addresses or routes
   change.** A reply may use an old source address or gateway. When an
   address first becomes local, every interface drops its queue because
   any of them could have used that address as a destination or gateway.
   Few replies wait at any time and a lost one is asked for again, so the
   stack does not check which are still good. Reapplying the same
-  configuration leaves the queues intact.
+  configuration leaves the queues intact. For UDP sends the stack checks
+  the route again using the socket's binding. It discards a send if the
+  selected interface, source or next hop changes. Reconfiguring an
+  interface itself discards all sends on that interface.
 - **Replies do not hold back the rest.** What the stack builds from its state,
   such as an ARP request or the data of a socket, gets a turn after a few
   replies at most, even if new ones keep arriving. ARP requests leave in the

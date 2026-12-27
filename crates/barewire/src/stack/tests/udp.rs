@@ -7,7 +7,10 @@ use core::net::{Ipv4Addr, SocketAddrV4};
 use barewire_packet::ethernet::{self, EtherType, Frame};
 use barewire_packet::{IpProtocol, ipv4, udp};
 
-use super::{CONFIG, IP, MAC, PEER_IP, PEER_MAC, new_stack, receive, transmit};
+use super::{
+    ASK, CONFIG, Duration, ECHO_REPLY, ECHO_REQUEST, IP, MAC, Operation, PEER_IP, PEER_MAC, SECOND, arp, new_stack,
+    ping_from, receive, receive_at, transmit, transmit_at,
+};
 use crate::{DropReason, Drops, Error, Received, Stack, UdpDatagram};
 
 const LOCAL: SocketAddrV4 = SocketAddrV4::new(IP, 8080);
@@ -455,4 +458,322 @@ fn lowering_the_send_limit_keeps_queued_data_and_allows_reception() {
     stack.udp_set_send_limit(id, 0).unwrap();
     assert_eq!(stack.udp_send_to(id, PEER, b""), full);
     assert_eq!(stack.counters(interface).unwrap().drops, Drops::default());
+}
+
+#[test]
+fn udp_and_echo_wait_for_the_same_gateway_on_each_link() {
+    let (mut stack, a) = new_stack(CONFIG);
+    let b = stack.add_interface(CONFIG).unwrap();
+    let other_ip = Ipv4Addr::new(10, 77, 0, 3);
+    stack.add_address(b, other_ip, 24).unwrap();
+    let far = Ipv4Addr::new(192, 0, 2, 1);
+    let remote = SocketAddrV4::new(far, 9000);
+    for interface in [a, b] {
+        stack
+            .add_route(interface, Ipv4Addr::UNSPECIFIED, 0, Some(PEER_IP))
+            .unwrap();
+    }
+    let first = stack.udp_bind(LOCAL).unwrap();
+    let second = stack.udp_bind(SocketAddrV4::new(other_ip, LOCAL.port())).unwrap();
+    for socket in [first, second] {
+        stack.udp_send_to(socket, remote, b"one").unwrap();
+        stack.udp_send_to(socket, PEER, b"two").unwrap();
+    }
+    assert_eq!(stack.next_deadline(), Some(Duration::ZERO));
+    assert_eq!(transmit(&mut stack, a).unwrap(), ASK);
+    assert_eq!(
+        transmit(&mut stack, b).unwrap(),
+        arp(Operation::REQUEST, MAC, other_ip, PEER_IP)
+    );
+    assert_eq!(receive(&mut stack, a, &ping_from(far)), Received::Handled);
+    assert_eq!(stack.next_deadline(), Some(SECOND));
+
+    // Only a resolves. The same IP on b must keep retrying independently
+    let answer = arp(Operation::REPLY, PEER_MAC, PEER_IP, IP);
+    assert_eq!(receive(&mut stack, a, &answer), Received::Handled);
+    let reply = transmit(&mut stack, a).unwrap();
+    assert_eq!(reply[..6], PEER_MAC.0);
+    assert_eq!(reply[30..34], far.octets());
+    for second in 1..=2 {
+        let request = transmit_at(SECOND * second, &mut stack, b).unwrap();
+        assert_eq!(request[38..42], PEER_IP.octets());
+    }
+    // Advancing time on a also releases expired sends on b
+    assert_eq!(transmit_at(SECOND * 3, &mut stack, a), None);
+    assert_eq!(stack.counters(b).unwrap().drops.arp_timeout, 2);
+    assert_eq!(stack.next_deadline(), None);
+    assert_eq!(transmit_at(SECOND * 3, &mut stack, b), None);
+    assert_eq!(stack.counters(a).unwrap().drops, Drops::default());
+    assert_eq!(stack.udp.pop_outgoing(second), None);
+    let datagram = stack.udp.pop_outgoing(first).unwrap();
+    assert_eq!(datagram.destination, remote);
+    assert_eq!(datagram.payload, b"one");
+    assert_eq!(stack.udp.pop_outgoing(first).unwrap().payload, b"two");
+}
+
+#[test]
+fn an_arp_timeout_releases_echo_and_udp_slots_without_losing_ready_datagrams() {
+    let (mut stack, id) = new_stack(crate::InterfaceConfig {
+        reply_slots: 2,
+        ..CONFIG
+    });
+    let socket = stack.udp_bind(LOCAL).unwrap();
+    stack.udp_set_send_limit(socket, 3).unwrap();
+    let other = SocketAddrV4::new(Ipv4Addr::new(10, 77, 0, 3), 8000);
+    stack.udp_send_to(socket, PEER, b"lost").unwrap();
+    stack.udp_send_to(socket, other, b"keep").unwrap();
+    stack.udp_send_to(socket, PEER, b"also lost").unwrap();
+    assert_eq!(receive(&mut stack, id, &ECHO_REQUEST), Received::Handled);
+    assert_eq!(transmit(&mut stack, id).unwrap(), ASK);
+    let answer = arp(Operation::REPLY, PEER_MAC, *other.ip(), IP);
+    assert_eq!(receive(&mut stack, id, &answer), Received::Handled);
+    for second in 1..=2 {
+        assert_eq!(transmit_at(SECOND * second, &mut stack, id).unwrap(), ASK);
+    }
+    assert_eq!(stack.udp_send_to(socket, other, b""), Err(Error::SendQueueFull));
+    let now = SECOND * 3;
+    assert_eq!(transmit_at(now, &mut stack, id), None);
+    assert_eq!(stack.counters(id).unwrap().drops.arp_timeout, 3);
+    assert_eq!(stack.next_deadline(), None);
+
+    let late = arp(Operation::REPLY, PEER_MAC, PEER_IP, IP);
+    assert_eq!(
+        receive_at(now, &mut stack, id, &late),
+        Received::Dropped(DropReason::Unsolicited)
+    );
+    stack.udp_send_to(socket, other, b"next").unwrap();
+    stack.udp_send_to(socket, PEER, b"retry").unwrap();
+    assert_eq!(stack.next_deadline(), Some(now));
+    assert_eq!(receive_at(now, &mut stack, id, &ECHO_REQUEST), Received::Handled);
+    assert_eq!(transmit_at(now, &mut stack, id).unwrap(), ASK);
+    assert_eq!(receive_at(now, &mut stack, id, &late), Received::Handled);
+    assert_eq!(transmit_at(now, &mut stack, id).unwrap(), ECHO_REPLY);
+    assert_eq!(transmit_at(now, &mut stack, id), None);
+    for payload in [b"keep".as_slice(), b"next", b"retry"] {
+        assert_eq!(stack.udp.pop_outgoing(socket).unwrap().payload, payload);
+    }
+    assert_eq!(stack.counters(id).unwrap().drops.arp_timeout, 3);
+}
+
+#[test]
+fn route_changes_drop_only_sends_whose_selected_path_changed() {
+    let (mut stack, first) = new_stack(CONFIG);
+    let second = stack.add_interface(CONFIG).unwrap();
+    let other_ip = Ipv4Addr::new(10, 78, 0, 2);
+    let gateway = Ipv4Addr::new(10, 78, 0, 1);
+    stack.add_address(second, other_ip, 24).unwrap();
+    let far = Ipv4Addr::new(192, 0, 2, 1);
+    let remote = SocketAddrV4::new(far, 9000);
+    stack.add_route(first, Ipv4Addr::UNSPECIFIED, 0, Some(PEER_IP)).unwrap();
+    let wildcard = stack.udp_bind(ANY).unwrap();
+    let bound = stack.udp_bind(SocketAddrV4::new(IP, 8081)).unwrap();
+    stack.udp_send_to(wildcard, PEER, b"before").unwrap();
+    stack.udp_send_to(wildcard, remote, b"redirected").unwrap();
+    stack.udp_send_to(wildcard, PEER, b"after").unwrap();
+    stack.udp_send_to(bound, remote, b"bound").unwrap();
+    assert_eq!(receive(&mut stack, first, &ping_from(far)), Received::Handled);
+    assert_eq!(transmit(&mut stack, first).unwrap(), ASK);
+
+    stack.add_route(second, far, 32, Some(gateway)).unwrap();
+    assert_eq!(stack.counters(first).unwrap().drops.reconfigured, 1);
+    assert_eq!(stack.counters(second).unwrap().drops.reconfigured, 0);
+    stack.udp_send_to(wildcard, remote, b"new route").unwrap();
+    stack.configure_interface(second, CONFIG).unwrap();
+    stack.add_route(second, far, 32, Some(gateway)).unwrap();
+    assert_eq!(stack.counters(second).unwrap().drops.reconfigured, 0);
+
+    // Replacing the original gateway invalidates the bound send and echo
+    let next = Ipv4Addr::new(10, 77, 0, 254);
+    stack.add_route(first, Ipv4Addr::UNSPECIFIED, 0, Some(next)).unwrap();
+    assert_eq!(stack.counters(first).unwrap().drops.reconfigured, 3);
+    assert_eq!(stack.udp.pop_outgoing(bound), None);
+    let answer = arp(Operation::REPLY, PEER_MAC, PEER_IP, IP);
+    assert_eq!(receive(&mut stack, first, &answer), Received::Handled);
+    assert_eq!(transmit(&mut stack, first), None);
+    stack
+        .configure_interface(
+            second,
+            crate::InterfaceConfig {
+                max_neighbors: 0,
+                ..CONFIG
+            },
+        )
+        .unwrap();
+    assert_eq!(stack.counters(second).unwrap().drops.reconfigured, 1);
+    assert_eq!(stack.udp.pop_outgoing(wildcard).unwrap().payload, b"before");
+    assert_eq!(stack.udp.pop_outgoing(wildcard).unwrap().payload, b"after");
+    assert_eq!(stack.udp.pop_outgoing(wildcard), None);
+}
+
+#[test]
+fn a_full_neighbor_table_rejects_only_sends_to_new_hops() {
+    let (mut stack, id) = new_stack(crate::InterfaceConfig {
+        max_neighbors: 1,
+        ..CONFIG
+    });
+    let socket = stack.udp_bind(LOCAL).unwrap();
+    stack.udp_set_send_limit(socket, 2).unwrap();
+    stack.udp_send_to(socket, PEER, b"first").unwrap();
+    let other = SocketAddrV4::new(Ipv4Addr::new(10, 77, 0, 3), 8000);
+    assert_eq!(
+        stack.udp_send_to(socket, other, b"other"),
+        Err(Error::NeighborTableFull)
+    );
+    stack.udp_send_to(socket, PEER, b"second").unwrap();
+    assert_eq!(transmit(&mut stack, id).unwrap(), ASK);
+    assert_eq!(transmit(&mut stack, id), None);
+    assert_eq!(stack.counters(id).unwrap().drops, Drops::default());
+    assert_eq!(stack.udp.pop_outgoing(socket).unwrap().payload, b"first");
+    assert_eq!(stack.udp.pop_outgoing(socket).unwrap().payload, b"second");
+}
+
+#[test]
+fn closing_the_last_socket_frees_the_neighbor_slot() {
+    let (mut stack, id) = new_stack(crate::InterfaceConfig {
+        max_neighbors: 1,
+        ..CONFIG
+    });
+    let first = stack.udp_bind(ANY).unwrap();
+    stack.udp_send_to(first, PEER, b"cancel").unwrap();
+    stack.udp_close(first).unwrap();
+    assert_eq!(stack.next_deadline(), None);
+
+    let other = Ipv4Addr::new(10, 77, 0, 3);
+    let second = stack.udp_bind(LOCAL).unwrap();
+    stack
+        .udp_send_to(second, SocketAddrV4::new(other, 9000), b"new")
+        .unwrap();
+    assert_eq!(transmit(&mut stack, id).unwrap()[38..42], other.octets());
+    stack.udp_close(second).unwrap();
+    assert_eq!(transmit_at(SECOND, &mut stack, id), None);
+    assert_eq!(stack.next_deadline(), None);
+    assert_eq!(stack.counters(id).unwrap().drops, Drops::default());
+}
+
+#[test]
+fn a_new_gateway_can_use_the_slot_of_the_old_lookup() {
+    let (mut stack, id) = new_stack(crate::InterfaceConfig {
+        max_neighbors: 1,
+        ..CONFIG
+    });
+    let socket = stack.udp_bind(LOCAL).unwrap();
+    let remote = SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 9000);
+    stack.add_route(id, Ipv4Addr::UNSPECIFIED, 0, Some(PEER_IP)).unwrap();
+    stack.udp_send_to(socket, remote, b"old").unwrap();
+    assert_eq!(receive(&mut stack, id, &ping_from(*remote.ip())), Received::Handled);
+    assert_eq!(transmit(&mut stack, id).unwrap(), ASK);
+
+    let other = Ipv4Addr::new(10, 77, 0, 254);
+    stack.add_route(id, Ipv4Addr::UNSPECIFIED, 0, Some(other)).unwrap();
+    assert_eq!(stack.counters(id).unwrap().drops.reconfigured, 2);
+    stack.udp_send_to(socket, remote, b"new").unwrap();
+    assert_eq!(transmit(&mut stack, id).unwrap()[38..42], other.octets());
+    assert_eq!(transmit_at(SECOND, &mut stack, id).unwrap()[38..42], other.octets());
+    assert_eq!(transmit_at(SECOND, &mut stack, id), None);
+}
+
+#[test]
+fn closing_sockets_keeps_a_lookup_shared_by_other_sockets_or_an_echo() {
+    let (mut stack, id) = new_stack(CONFIG);
+    let mut sockets = Vec::new();
+    for port in 8080..8085 {
+        let ip = if port % 2 == 0 { IP } else { Ipv4Addr::UNSPECIFIED };
+        let socket = stack.udp_bind(SocketAddrV4::new(ip, port)).unwrap();
+        stack.udp_send_to(socket, PEER, b"waiting").unwrap();
+        sockets.push(socket);
+    }
+    assert_eq!(transmit(&mut stack, id).unwrap(), ASK);
+    // Unlink the middle, tail and head of the list for this hop
+    for i in [2, 0, 4] {
+        stack.udp_close(sockets[i]).unwrap();
+    }
+    let rebound = stack.udp_bind(LOCAL).unwrap();
+    for n in 1..=2 {
+        assert_eq!(transmit_at(SECOND * n, &mut stack, id).unwrap(), ASK);
+    }
+    let now = SECOND * 3;
+    assert_eq!(transmit_at(now, &mut stack, id), None);
+    assert_eq!(stack.counters(id).unwrap().drops.arp_timeout, 2);
+    for i in [1, 3] {
+        assert_eq!(stack.udp.pop_outgoing(sockets[i]), None);
+    }
+
+    stack.udp_send_to(rebound, PEER, b"waiting").unwrap();
+    assert_eq!(receive_at(now, &mut stack, id, &ECHO_REQUEST), Received::Handled);
+    stack.udp_close(rebound).unwrap();
+    assert_eq!(transmit_at(now, &mut stack, id).unwrap(), ASK);
+    let answer = arp(Operation::REPLY, PEER_MAC, PEER_IP, IP);
+    assert_eq!(receive_at(now, &mut stack, id, &answer), Received::Handled);
+    assert_eq!(transmit_at(now, &mut stack, id).unwrap(), ECHO_REPLY);
+}
+
+#[test]
+fn a_send_at_the_arp_deadline_starts_a_new_lookup_before_transmit() {
+    for rebind in [false, true] {
+        let (mut stack, id) = new_stack(CONFIG);
+        let mut socket = stack.udp_bind(LOCAL).unwrap();
+        stack.udp_set_send_limit(socket, 1).unwrap();
+        stack.udp_send_to(socket, PEER, b"old").unwrap();
+        for n in 0..3 {
+            assert_eq!(transmit_at(SECOND * n, &mut stack, id).unwrap(), ASK);
+        }
+        if rebind {
+            stack.udp_close(socket).unwrap();
+            socket = stack.udp_bind(LOCAL).unwrap();
+        }
+
+        // A receive turn can deliver a request to the application before the
+        // device offers a transmit buffer for the same instant
+        let now = SECOND * 3;
+        let request = frame(PEER, LOCAL, b"request");
+        assert_eq!(receive_at(now, &mut stack, id, &request), Received::Handled);
+        let source = stack.udp_recv(socket).unwrap().unwrap().source;
+        stack.udp_send_to(socket, source, b"fresh").unwrap();
+        assert_eq!(transmit_at(now, &mut stack, id).unwrap(), ASK);
+        assert_eq!(stack.counters(id).unwrap().drops.arp_timeout, u64::from(!rebind));
+        assert_eq!(stack.udp.pop_outgoing(socket).unwrap().payload, b"fresh");
+    }
+}
+
+#[test]
+fn advancing_time_after_idle_makes_old_neighbors_replaceable() {
+    let (mut stack, id) = super::stack_with_peer(crate::InterfaceConfig {
+        max_neighbors: 1,
+        ..CONFIG
+    });
+    assert_eq!(receive(&mut stack, id, &ECHO_REQUEST), Received::Handled);
+    assert_eq!(transmit(&mut stack, id).unwrap(), ECHO_REPLY);
+    let socket = stack.udp_bind(ANY).unwrap();
+    let next = Ipv4Addr::new(10, 77, 0, 3);
+    let other = SocketAddrV4::new(next, 9000);
+    assert_eq!(
+        stack.udp_send_to(socket, other, b"early"),
+        Err(Error::NeighborTableFull)
+    );
+    assert_eq!(stack.next_deadline(), None);
+
+    let now = CONFIG.confirm_neighbors_after;
+    stack.advance_time(now);
+    stack.udp_send_to(socket, other, b"later").unwrap();
+    assert_eq!(stack.next_deadline(), Some(now));
+    assert_eq!(transmit_at(now, &mut stack, id).unwrap()[38..42], next.octets());
+}
+
+#[test]
+fn reopening_does_not_repeat_an_arp_request_within_one_second() {
+    let (mut stack, id) = new_stack(CONFIG);
+    let old = stack.udp_bind(LOCAL).unwrap();
+    stack.udp_send_to(old, PEER, b"old").unwrap();
+    for n in 0..3 {
+        assert_eq!(transmit_at(SECOND * n, &mut stack, id).unwrap(), ASK);
+    }
+    stack.udp_close(old).unwrap();
+    let new = stack.udp_bind(LOCAL).unwrap();
+    stack.udp_send_to(new, PEER, b"fresh").unwrap();
+    assert_eq!(transmit_at(SECOND * 2, &mut stack, id), None);
+    for n in 3..6 {
+        assert_eq!(stack.next_deadline(), Some(SECOND * n));
+        assert_eq!(transmit_at(SECOND * n, &mut stack, id).unwrap(), ASK);
+    }
+    assert_eq!(stack.counters(id).unwrap().drops.arp_timeout, 0);
 }

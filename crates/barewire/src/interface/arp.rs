@@ -9,6 +9,7 @@ use barewire_packet::{self as packet, MacAddress};
 
 use super::{Interface, write_header};
 use crate::counters::{BufferTooShort, DropReason};
+use crate::neighbors::Confirmation;
 use crate::routes::InterfaceRoutes;
 
 impl Interface {
@@ -37,11 +38,18 @@ impl Interface {
         }
 
         let is_neighbor = routes.is_neighbor(sender_ip);
-        let is_known = if is_neighbor {
+        let change = if is_neighbor {
             self.neighbors.confirm(now, sender_ip, sender_mac)
         } else {
-            false
+            Confirmation::Missing
         };
+        // Even a request for another host can complete our lookup (RFC 826)
+        if change == Confirmation::Resolved {
+            if let Some(reply) = self.replies.resolve(sender_ip) {
+                write_header(reply, sender_mac, self.config.mac, EtherType::IPV4)?;
+            }
+        }
+        let is_known = change != Confirmation::Missing;
         let target_ip = packet.target_ip();
         if !routes.is_own(target_ip) {
             return if is_known { Ok(()) } else { Err(DropReason::NotForUs) };
@@ -68,10 +76,7 @@ impl Interface {
         Ok(())
     }
 
-    /// Writes the next ARP request that is due at the start of `buffer`, and
-    /// returns its length, or why it is dropped
-    ///
-    /// Returns `None` if none is due.
+    /// Writes the next due ARP request, if any
     pub(super) fn send_arp_request(
         &mut self,
         now: Duration,

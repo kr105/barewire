@@ -11,14 +11,14 @@ pub struct Counters {
     pub received: u64,
     /// Frames that were sent
     pub sent: u64,
-    /// Frames that were dropped
+    /// Frames and queued datagrams that were dropped
     pub drops: Drops,
     /// Times an ARP request came from a new neighbor that could not be added to
     /// the table, which does not prevent the answer
     pub not_learned: u64,
 }
 
-/// The frames that an interface dropped, by reason
+/// What an interface dropped, by reason
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Drops {
     /// Received, but cut short, or with a field that is invalid
@@ -41,8 +41,12 @@ pub struct Drops {
     pub udp_queue_full: u64,
     /// Not answered, because no route reaches the destination
     pub no_route: u64,
-    /// Not answered, because ARP resolution for the next hop started or was already pending
+    /// Echo replies that could not wait for ARP without taking the last slot
     pub unknown_neighbor: u64,
+    /// Pending echo replies replaced by a newer one for the same next hop
+    pub echo_replaced: u64,
+    /// Echo replies and UDP datagrams discarded when ARP retries ran out
+    pub arp_timeout: u64,
     /// Not answered, because the neighbor table had no room to start ARP resolution
     pub neighbor_table_full: u64,
     /// Dropped because ARP resolution or UDP reception could not reserve memory
@@ -54,7 +58,7 @@ pub struct Drops {
     pub no_reply_slot: u64,
     /// Not sent, because the frame did not fit the buffer to write it in
     pub buffer_too_short: u64,
-    /// Queued replies dropped after a change of interface configuration, address or route
+    /// Queued replies and UDP sends dropped after a configuration or route change
     pub reconfigured: u64,
 }
 

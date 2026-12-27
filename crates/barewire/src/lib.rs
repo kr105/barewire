@@ -44,6 +44,8 @@ pub enum Error {
     DatagramTooLong,
     /// The socket cannot queue another outgoing datagram
     SendQueueFull,
+    /// The interface has no room to resolve another neighbor
+    NeighborTableFull,
     /// The MTU is below the [IPv4 minimum](packet::ipv4::MIN_MTU)
     InvalidMtu,
     /// The address is invalid for this interface or socket operation
@@ -65,6 +67,7 @@ impl fmt::Display for Error {
             Self::NoRoute => f.write_str("no route to destination"),
             Self::DatagramTooLong => f.write_str("datagram too long"),
             Self::SendQueueFull => f.write_str("send queue full"),
+            Self::NeighborTableFull => f.write_str("neighbor table full"),
             Self::InvalidMtu => write!(f, "MTU must be at least {} bytes", packet::ipv4::MIN_MTU),
             Self::InvalidAddress => f.write_str("invalid address"),
             Self::InvalidPrefix => f.write_str("invalid prefix"),

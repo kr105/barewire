@@ -8,7 +8,7 @@ use barewire_packet::ethernet::{self, EtherType, Frame};
 use barewire_packet::{self as packet, MacAddress};
 
 use crate::counters::{BufferTooShort, Counters, DropReason};
-use crate::neighbors::Neighbors;
+use crate::neighbors::{InsertError, Neighbors};
 use crate::replies::Replies;
 use crate::routes::InterfaceRoutes;
 use crate::{Error, Received, Seed};
@@ -29,7 +29,8 @@ pub struct InterfaceConfig {
     pub mtu: usize,
     /// How many replies can wait to be sent
     ///
-    /// Each takes the memory of the longest frame, whatever its length.
+    /// Each takes the memory of the longest frame. Echo replies waiting
+    /// for ARP leave at least one slot for ready replies
     pub reply_slots: usize,
     /// How many neighbors it remembers at most
     ///
@@ -80,20 +81,25 @@ impl Interface {
         })
     }
 
-    /// Changes the configuration, drops the replies that wait, and forgets the
-    /// neighbors that no longer fit
-    pub(crate) fn configure(&mut self, config: InterfaceConfig) -> Result<(), Error> {
+    /// Reports whether the configuration changed. A change drops queued
+    /// replies, cancels unresolved lookups and keeps the neighbors that fit
+    pub(crate) fn configure(&mut self, config: InterfaceConfig) -> Result<bool, Error> {
         if self.config == config {
-            return Ok(());
+            return Ok(false);
         }
         config.validate()?;
         let replies = config.reserve_replies()?;
-        self.counters.drops.reconfigured += self.replies.waiting() as u64;
+        self.count_reconfigured(self.replies.waiting());
         self.replies = replies;
         self.neighbors
             .configure(config.max_neighbors, config.confirm_neighbors_after);
         self.config = config;
-        Ok(())
+        Ok(true)
+    }
+
+    /// Ensures the next hop has a usable MAC or an active ARP lookup
+    pub(crate) fn resolve_neighbor(&mut self, now: Duration, ip: Ipv4Addr) -> Result<Option<MacAddress>, InsertError> {
+        self.neighbors.find(now, ip)
     }
 
     /// Returns the maximum packet length without the Ethernet header
@@ -106,23 +112,40 @@ impl Interface {
         &self.counters
     }
 
+    pub(crate) fn count_reconfigured(&mut self, dropped: usize) {
+        self.counters.drops.reconfigured += dropped as u64;
+    }
+
+    /// Cancels an unresolved lookup after its last UDP send was removed
+    /// unless an echo reply still needs it
+    pub(crate) fn cancel_unused_lookup(&mut self, ip: Ipv4Addr) {
+        if !self.replies.has_pending(ip) {
+            self.neighbors.cancel_lookup(ip);
+        }
+    }
+
     /// Forgets a neighbor whose address is now the stack's, and drops the
     /// replies that wait
-    pub(crate) fn address_became_local(&mut self, ip: Ipv4Addr) {
+    pub(crate) fn address_became_local(&mut self, ip: Ipv4Addr, has_sends: impl Fn(Ipv4Addr) -> bool) {
         self.neighbors.forget(ip);
-        self.drop_replies();
+        self.drop_replies(has_sends);
     }
 
     /// Forgets the neighbors that are no longer on the link, and drops the
     /// replies that wait
-    pub(crate) fn routes_changed(&mut self, routes: InterfaceRoutes<'_>) {
-        self.neighbors.retain(|ip| routes.is_neighbor(ip));
-        self.drop_replies();
+    pub(crate) fn routes_changed(&mut self, routes: InterfaceRoutes<'_>, has_sends: impl Fn(Ipv4Addr) -> bool) {
+        self.neighbors.retain(|ip, _| routes.is_neighbor(ip));
+        self.drop_replies(has_sends);
     }
 
-    /// Drops the replies that wait, written for addresses and routes that changed
-    fn drop_replies(&mut self) {
-        self.counters.drops.reconfigured += self.replies.clear() as u64;
+    /// Drops stale replies and cancels their lookups unless a socket still needs them
+    fn drop_replies(&mut self, has_sends: impl Fn(Ipv4Addr) -> bool) {
+        let dropped = self.replies.clear(|ip| {
+            if !has_sends(ip) {
+                self.neighbors.cancel_lookup(ip);
+            }
+        });
+        self.count_reconfigured(dropped);
     }
 
     /// Handles a frame that arrived, and returns the IPv4 packet that it
@@ -171,10 +194,31 @@ impl Interface {
         }
     }
 
-    /// Writes the next frame to send at the start of `buffer`, and returns its
-    /// length
+    /// Makes ARP retries ready and releases packets for expired lookups
+    pub(crate) fn advance_time(&mut self, now: Duration, mut expire_sends: impl FnMut(Ipv4Addr) -> usize) {
+        while let Some(ip) = self.neighbors.advance_time(now) {
+            let echo = self.replies.expire(ip);
+            let datagrams = expire_sends(ip);
+            self.counters.drops.arp_timeout += u64::from(echo) + datagrams as u64;
+        }
+    }
+
+    /// Sends one frame, giving ARP a turn after a bounded burst of replies
     pub(crate) fn transmit(&mut self, now: Duration, routes: InterfaceRoutes<'_>, buffer: &mut [u8]) -> Option<usize> {
-        while let Some(result) = self.next_frame(now, routes, buffer) {
+        loop {
+            let request = if !self.replies.has_ready() || self.reply_burst == MAX_REPLY_BURST {
+                self.reply_burst = 0;
+                self.send_arp_request(now, routes, buffer)
+            } else {
+                None
+            };
+            let result = if let Some(request) = request {
+                request
+            } else {
+                let reply = self.replies.send(buffer)?;
+                self.reply_burst += 1;
+                reply
+            };
             match result {
                 Ok(len) => {
                     self.counters.sent += 1;
@@ -183,61 +227,26 @@ impl Interface {
                 Err(BufferTooShort) => self.counters.drops.buffer_too_short += 1,
             }
         }
-        None
     }
 
-    /// Writes the next frame to send, or returns why it is dropped
-    ///
-    /// Gives ARP a turn even if a new reply arrives for every buffer
-    fn next_frame(
-        &mut self,
-        now: Duration,
-        routes: InterfaceRoutes<'_>,
-        buffer: &mut [u8],
-    ) -> Option<Result<usize, BufferTooShort>> {
-        if self.replies.waiting() == 0 || self.reply_burst == MAX_REPLY_BURST {
-            self.reply_burst = 0;
-            if let Some(request) = self.send_arp_request(now, routes, buffer) {
-                return Some(request);
-            }
-        }
-        let reply = self.replies.send(buffer)?;
-        self.reply_burst += 1;
-        Some(reply)
-    }
-
-    /// Returns when `transmit` has something to send, even if nothing arrives
+    /// Returns when a reply is ready or an ARP timer is due
     pub(crate) fn next_deadline(&self) -> Option<Duration> {
-        if self.replies.waiting() > 0 {
+        if self.replies.has_ready() {
             return Some(Duration::ZERO); // now
         }
         self.neighbors.next_deadline()
     }
 
-    /// Checks that a reply of `payload_len` bytes fits the MTU and has a free
-    /// slot to wait in
-    fn check_reply(&self, payload_len: usize) -> Result<(), DropReason> {
-        if payload_len > self.config.mtu {
-            return Err(DropReason::ReplyTooLong);
-        }
-        if !self.replies.has_free() {
-            return Err(DropReason::NoReplySlot);
-        }
-        Ok(())
-    }
-
-    /// Adds a reply to the ones that wait, and returns its payload, to be
-    /// written
-    ///
-    /// Adds nothing if the reply is longer than the MTU, or has no slot to wait
-    /// in.
+    /// Queues a ready reply and returns its payload to be written
     fn add_reply(
         &mut self,
         destination: MacAddress,
         ethertype: EtherType,
         payload_len: usize,
     ) -> Result<&mut [u8], DropReason> {
-        self.check_reply(payload_len)?;
+        if payload_len > self.config.mtu {
+            return Err(DropReason::ReplyTooLong);
+        }
         let frame = self
             .replies
             .add(ethernet::HEADER_LEN + payload_len)
@@ -246,21 +255,31 @@ impl Interface {
         Ok(&mut frame[ethernet::HEADER_LEN..])
     }
 
-    /// Adds an IPv4 reply of `len` bytes for `next_hop` to the ones that wait,
-    /// and returns it, to be written
-    ///
-    /// Checks the MTU and reply slots first, so that no neighbor is asked for in
-    /// vain. Returns [`DropReason::UnknownNeighbor`] only while ARP resolution is
-    /// pending
-    pub(crate) fn add_ipv4_reply(
+    /// Queues an echo reply for `next_hop`, deferring its Ethernet header
+    /// until ARP resolves, and returns the IPv4 packet to be written
+    pub(crate) fn add_echo_reply(
         &mut self,
         now: Duration,
         next_hop: Ipv4Addr,
         len: usize,
     ) -> Result<&mut [u8], DropReason> {
-        self.check_reply(len)?;
-        let destination = self.neighbors.find(now, next_hop)?.ok_or(DropReason::UnknownNeighbor)?;
-        self.add_reply(destination, EtherType::IPV4, len)
+        if len > self.config.mtu {
+            return Err(DropReason::ReplyTooLong);
+        }
+        if !self.replies.can_queue_echo(next_hop) {
+            return Err(DropReason::NoReplySlot);
+        }
+        if let Some(mac) = self.resolve_neighbor(now, next_hop)? {
+            return self.add_reply(mac, EtherType::IPV4, len);
+        }
+        let (frame, replaced) = self
+            .replies
+            .defer(next_hop, ethernet::HEADER_LEN + len)
+            .ok_or(DropReason::UnknownNeighbor)?;
+        if replaced {
+            self.counters.drops.echo_replaced += 1;
+        }
+        Ok(&mut frame[ethernet::HEADER_LEN..])
     }
 }
 

@@ -140,15 +140,78 @@ fn a_failed_udp_send_preserves_the_queue_and_allows_a_retry() {
             |(host, _), result| {
                 assert_eq!(result, Err(Error::OutOfMemory));
                 assert_eq!(host.stack.counters(host.id).unwrap().drops, Drops::default());
+                assert_eq!(host.stack.next_deadline(), (waiting > 0).then_some(host.now));
             },
             |(host, id), result| {
                 // The retry must take the last slot, leaving every earlier send in place
                 result.unwrap();
                 assert_eq!(host.stack.udp_send(*id, b""), Err(Error::SendQueueFull));
+                host.expect_arp(Operation::REQUEST, PEER);
+                assert_eq!(host.transmit(), None);
             },
         );
     }
     assert!(failures > 0);
+}
+
+#[test]
+fn sharing_a_pending_hop_needs_no_new_table_entry() {
+    // Exercise full tables without assuming how many keys trigger growth
+    for count in 1..=32 {
+        let mut host = Host::new(InterfaceConfig {
+            max_neighbors: 32,
+            ..CONFIG
+        });
+        host.stack.add_address(host.id, IP, 24).unwrap();
+        let first = host.stack.udp_bind(SocketAddrV4::new(IP, 8080)).unwrap();
+        let second = host.stack.udp_bind(SocketAddrV4::new(IP, 8081)).unwrap();
+        for n in 10..10 + count {
+            host.stack
+                .udp_send_to(first, SocketAddrV4::new(address(n), 9000), b"one")
+                .unwrap();
+        }
+        // Return a payload buffer so the next send needs only the existing hop
+        assert_eq!(host.receive(&udp(b"warm")), Received::Handled);
+        host.stack.udp_recv(first).unwrap().unwrap();
+        let (calls, ()) = allocator::count(|| {
+            host.stack
+                .udp_send_to(second, SocketAddrV4::new(address(10), 9000), b"two")
+                .unwrap();
+            host.stack.udp_close(second).unwrap();
+        });
+        assert_eq!(calls, 0, "{count} next hops");
+    }
+}
+
+#[test]
+fn udp_and_echo_reuse_their_slots_after_arp_expires() {
+    let mut host = Host::connected();
+    let id = host.stack.udp_bind(SocketAddrV4::new(IP, 8080)).unwrap();
+    host.stack.udp_set_send_limit(id, 1).unwrap();
+    let peer = SocketAddrV4::new(PEER, 9000);
+    let echo = ping(PEER);
+    let queue = |host: &mut Host| {
+        host.stack.udp_send_to(id, peer, b"waiting").unwrap();
+        assert_eq!(host.receive(&echo), Received::Handled);
+    };
+    queue(&mut host);
+    let (calls, ()) = allocator::count(|| {
+        for _ in 0..1_000 {
+            assert_eq!(host.receive(&echo), Received::Handled);
+            for _ in 0..3 {
+                host.expect_arp(Operation::REQUEST, PEER);
+                host.now = host.stack.next_deadline().unwrap();
+            }
+            assert_eq!(host.transmit(), None);
+            queue(&mut host);
+        }
+        assert_eq!(host.receive(&arp(Operation::REPLY, PEER, IP)), Received::Handled);
+        host.expect_echo_reply(PEER);
+    });
+    assert_eq!(calls, 0);
+    let drops = host.stack.counters(host.id).unwrap().drops;
+    assert_eq!(drops.arp_timeout, 2_000);
+    assert_eq!(drops.echo_replaced, 1_000);
 }
 
 #[test]
@@ -285,10 +348,7 @@ fn adding_an_address_is_atomic() {
                 }
             },
             |host, ()| {
-                assert_eq!(
-                    host.receive(&ping(PEER)),
-                    Received::Dropped(DropReason::UnknownNeighbor)
-                );
+                assert_eq!(host.receive(&ping(PEER)), Received::Handled);
                 host.expect_arp(Operation::REQUEST, PEER);
             },
         );
@@ -316,10 +376,7 @@ fn a_failed_prefix_change_keeps_the_old_network() {
         Host::connected,
         |host| host.stack.add_address(host.id, IP, 25),
         |host| {
-            assert_eq!(
-                host.receive(&ping(peer)),
-                Received::Dropped(DropReason::UnknownNeighbor)
-            );
+            assert_eq!(host.receive(&ping(peer)), Received::Handled);
             host.expect_arp(Operation::REQUEST, peer);
         },
         |host, ()| {
@@ -418,7 +475,7 @@ fn a_failed_lookup_keeps_old_neighbors_and_schedules_no_request() {
             );
         },
         |host, result| {
-            assert_eq!(result, Received::Dropped(DropReason::UnknownNeighbor));
+            assert_eq!(result, Received::Handled);
             assert_eq!(host.stack.next_deadline(), Some(host.now));
             host.expect_arp(Operation::REQUEST, PEER);
         },

@@ -81,7 +81,7 @@ impl Stack {
         // from the address that the request was for (RFC 1122, section 3.2.2.6)
         let (source, destination) = (packet.destination(), packet.source());
         let len = packet.payload().len();
-        let payload = self.add_ipv4_reply(now, id, source, destination, IpProtocol::ICMP, len)?;
+        let payload = self.add_echo_reply(now, id, source, destination, len)?;
         payload.copy_from_slice(packet.payload());
         let mut reply = icmpv4::Message::new(payload)?;
         reply.set_message_type(MessageType::ECHO_REPLY);
@@ -89,15 +89,14 @@ impl Stack {
         Ok(())
     }
 
-    /// Routes and queues an IPv4 reply on the incoming interface and returns
+    /// Routes and queues an echo reply on the incoming interface and returns
     /// its payload of `payload_len` bytes, to be written
-    fn add_ipv4_reply(
+    fn add_echo_reply(
         &mut self,
         now: Duration,
         id: InterfaceId,
         source: Ipv4Addr,
         destination: Ipv4Addr,
-        protocol: IpProtocol,
         payload_len: usize,
     ) -> Result<&mut [u8], DropReason> {
         let route = self
@@ -110,12 +109,12 @@ impl Stack {
             .filter(|&len| u16::try_from(len).is_ok())
             .ok_or(DropReason::ReplyTooLong)?;
         let interface = &mut self.interfaces[route.interface.0];
-        let packet = interface.add_ipv4_reply(now, route.next_hop, len)?;
+        let packet = interface.add_echo_reply(now, route.next_hop, len)?;
         let mut header = ipv4::Packet::init(&mut *packet)?;
         // A packet that is never fragmented needs no identification (RFC 6864)
         header.set_dont_fragment(true);
         header.set_ttl(TTL);
-        header.set_protocol(protocol);
+        header.set_protocol(IpProtocol::ICMP);
         header.set_source(route.source);
         header.set_destination(destination);
         header.fill_checksum();

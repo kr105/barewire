@@ -6,7 +6,9 @@ use core::net::{Ipv4Addr, SocketAddrV4};
 use barewire_packet::{ipv4, udp};
 use hashbrown::HashMap;
 
-use super::Stack;
+use super::{InterfaceId, Stack};
+use crate::neighbors::InsertError;
+use crate::routes::Ipv4Route;
 use crate::{DropReason, Error, Seed};
 
 mod queue;
@@ -185,8 +187,10 @@ impl Stack {
     /// Queues a complete datagram for `destination` without changing the peer
     ///
     /// A wildcard socket takes its source address from the route. The stack
-    /// copies the payload, which may be empty, and keeps both endpoints even
-    /// if the socket changes peers. [`Stack::transmit`] does not yet emit UDP frames
+    /// copies the payload, which may be empty, and starts ARP if necessary
+    /// using the last time supplied to the stack. After an idle period,
+    /// call [`Stack::advance_time`] before sending. Changing peers keeps
+    /// queued sends. [`Stack::transmit`] does not yet emit UDP frames
     ///
     /// # Errors
     ///
@@ -195,7 +199,8 @@ impl Stack {
     /// [`Error::NoRoute`] if no route can reach the destination from this socket,
     /// [`Error::DatagramTooLong`] if the packet exceeds the outgoing MTU or the
     /// IPv4 length limit, [`Error::SendQueueFull`] at the socket's send limit,
-    /// or [`Error::OutOfMemory`] if the buffers cannot grow. Nothing is queued on error
+    /// [`Error::NeighborTableFull`] if ARP cannot start another lookup,
+    /// or [`Error::OutOfMemory`] if storage cannot grow. Nothing is queued on error
     pub fn udp_send_to(&mut self, id: UdpSocketId, destination: SocketAddrV4, payload: &[u8]) -> Result<(), Error> {
         self.queue_udp(id, Some(destination), payload)
     }
@@ -220,8 +225,8 @@ impl Stack {
         };
 
         // The IPv4 total length includes both headers (RFC 791, section 3.1)
-        let mtu = self.interfaces[route.interface.0].mtu();
-        let max_packet = mtu.min(usize::from(u16::MAX));
+        let interface = &mut self.interfaces[route.interface.0];
+        let max_packet = interface.mtu().min(usize::from(u16::MAX));
         if payload.len() > max_packet - ipv4::MIN_HEADER_LEN - udp::HEADER_LEN {
             return Err(Error::DatagramTooLong);
         }
@@ -232,22 +237,38 @@ impl Stack {
             destination,
             payload,
         };
-        socket
+        // Reserve the payload before starting ARP so a failed send cannot
+        // evict a neighbor or leave a new request behind
+        let index = socket
             .outgoing
-            .push(&mut self.udp.buffers, datagram)
+            .prepare_send(&mut self.udp.buffers, datagram, route.next_hop)
             .map_err(|err| match err {
                 QueueError::Full => Error::SendQueueFull,
                 QueueError::OutOfMemory => Error::OutOfMemory,
-            })
+            })?;
+        if let Err(err) = interface.resolve_neighbor(self.now, route.next_hop) {
+            self.udp.buffers.release(index);
+            return Err(match err {
+                InsertError::Full => Error::NeighborTableFull,
+                InsertError::OutOfMemory => Error::OutOfMemory,
+            });
+        }
+        socket.outgoing.append(&mut self.udp.buffers, index);
+        Ok(())
     }
 
     /// Closes a UDP socket, discards both queues and releases its binding
+    /// and any ARP lookups that no other packet needs
     ///
     /// # Errors
     ///
     /// Returns [`Error::UnknownSocket`] for a closed socket
     pub fn udp_close(&mut self, id: UdpSocketId) -> Result<(), Error> {
-        self.udp.close(id)
+        self.udp.close(id, |route, last| {
+            if last {
+                self.interfaces[route.interface.0].cancel_unused_lookup(route.next_hop);
+            }
+        })
     }
 }
 
@@ -274,28 +295,66 @@ impl Sockets {
             per_port: HashMap::with_hasher(seed),
             last_generation: 0,
             max: u16::MAX as usize,
-            buffers: Buffers::new(),
+            buffers: Buffers::new(seed),
         }
+    }
+
+    /// Finds the unique binding for a local endpoint in either direction
+    fn bound_socket(bound: &mut Bindings, local: SocketAddrV4) -> Option<&mut Socket> {
+        if bound.contains_key(&local) {
+            return bound.get_mut(&local);
+        }
+        let wildcard = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, local.port());
+        bound.get_mut(&wildcard)
     }
 
     /// Delivers a validated datagram to the socket bound to its destination
     pub(super) fn receive(&mut self, datagram: UdpDatagram<'_>) -> Result<(), DropReason> {
-        let socket = if let Some(socket) = self.bound.get_mut(&datagram.destination) {
-            socket
-        } else {
-            let wildcard = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, datagram.destination.port());
-            self.bound.get_mut(&wildcard).ok_or(DropReason::NoUdpSocket)?
-        };
+        let socket = Self::bound_socket(&mut self.bound, datagram.destination).ok_or(DropReason::NoUdpSocket)?;
         if socket.peer.is_some_and(|peer| peer != datagram.source) {
             return Err(DropReason::WrongUdpPeer);
         }
         socket
             .incoming
-            .push(&mut self.buffers, datagram)
+            .receive(&mut self.buffers, datagram)
             .map_err(|err| match err {
                 QueueError::Full => DropReason::UdpQueueFull,
                 QueueError::OutOfMemory => DropReason::OutOfMemory,
             })
+    }
+
+    /// Releases only datagrams for the expired neighbor on this link
+    pub(super) fn expire(&mut self, id: InterfaceId, ip: Ipv4Addr) -> usize {
+        let mut dropped = 0;
+        while let Some((index, source)) = self.buffers.first_send(id, ip) {
+            let Some(socket) = Self::bound_socket(&mut self.bound, source) else {
+                break;
+            };
+            socket.outgoing.remove(&mut self.buffers, index);
+            dropped += 1;
+        }
+        dropped
+    }
+
+    /// Checks whether any socket has a datagram queued for this hop
+    pub(super) fn has_sends(&self, id: InterfaceId, ip: Ipv4Addr) -> bool {
+        self.buffers.first_send(id, ip).is_some()
+    }
+
+    /// Removes sends selected by their binding, original route and destination,
+    /// reporting each removal and whether it was the last send for its hop
+    pub(super) fn discard_sends(
+        &mut self,
+        mut discard: impl FnMut(Ipv4Addr, Ipv4Route, Ipv4Addr) -> bool,
+        mut discarded: impl FnMut(Ipv4Route, bool),
+    ) {
+        for (local, socket) in &mut self.bound {
+            socket.outgoing.discard_sends(
+                &mut self.buffers,
+                |route, destination| discard(*local.ip(), route, destination),
+                &mut discarded,
+            );
+        }
     }
 
     /// Takes the oldest queued send for inspection by the socket tests
@@ -330,10 +389,10 @@ impl Sockets {
         Ok(UdpSocketId { local, generation })
     }
 
-    fn close(&mut self, id: UdpSocketId) -> Result<(), Error> {
+    fn close(&mut self, id: UdpSocketId, discarded: impl FnMut(Ipv4Route, bool)) -> Result<(), Error> {
         let socket = id.get_mut(&mut self.bound)?;
-        socket.incoming.clear(&mut self.buffers);
-        socket.outgoing.clear(&mut self.buffers);
+        socket.incoming.clear_received(&mut self.buffers);
+        socket.outgoing.discard_sends(&mut self.buffers, |_, _| true, discarded);
         self.bound.remove(&id.local);
         let port = id.local.port();
         if let Some(count) = self.per_port.get_mut(&port) {

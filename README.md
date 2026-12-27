@@ -26,8 +26,8 @@ lessons on every project.
 
 - [`barewire-packet`](crates/barewire-packet): views over packet buffers
 - [`barewire`](crates/barewire): the stack, with ARP, ping replies and UDP
-  reception over IPv4. Outgoing UDP datagrams can be queued but do not
-  yet leave the stack
+  reception over IPv4. The stack queues outgoing UDP datagrams and
+  resolves their next hops with ARP. UDP frames do not yet leave the stack
 - [`barewire-linux`](crates/barewire-linux): what the Linux devices share
 - [`barewire-tap`](crates/barewire-tap): a TAP device
 - [`barewire-xdp`](crates/barewire-xdp): `AF_XDP` sockets (empty for now)
