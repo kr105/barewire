@@ -41,8 +41,13 @@ pub(super) struct Queue {
 pub(super) struct Buffers {
     slots: Vec<Slot>,
     free: Option<usize>,
-    /// First send per link and next hop, so a timeout visits only its datagrams
-    by_hop: HashMap<(InterfaceId, Ipv4Addr), usize, Seed>,
+    /// Sends in order per link and next hop, across all sockets
+    by_hop: HashMap<(InterfaceId, Ipv4Addr), Sends, Seed>,
+}
+
+struct Sends {
+    first: usize,
+    last: usize,
 }
 
 struct Slot {
@@ -102,32 +107,49 @@ impl Buffers {
     /// Stores a send and indexes it by next hop before starting ARP
     fn store_send(&mut self, datagram: UdpDatagram<'_>, hop: Ipv4Addr) -> Result<usize, QueueError> {
         let key = (datagram.interface, hop);
-        let first = self.by_hop.get(&key).copied();
-        if first.is_none() {
+        let last = self.by_hop.get(&key).map(|sends| sends.last);
+        if last.is_none() {
             self.by_hop.try_reserve(1).map_err(|_| QueueError::OutOfMemory)?;
         }
         let index = self.store(datagram).map_err(|_| QueueError::OutOfMemory)?;
         self.slots[index].send = Some(SendLinks {
             gateway: (hop != *datagram.destination.ip()).then_some(hop),
             previous_in_socket: None,
-            previous_at_hop: None,
-            next_at_hop: first,
+            previous_at_hop: last,
+            next_at_hop: None,
         });
-        if let Some(links) = first.and_then(|i| self.slots[i].send.as_mut()) {
-            links.previous_at_hop = Some(index);
+        if let Some(links) = last.and_then(|i| self.slots[i].send.as_mut()) {
+            links.next_at_hop = Some(index);
         }
-        if let Some(head) = self.by_hop.get_mut(&key) {
-            *head = index;
+        if let Some(sends) = self.by_hop.get_mut(&key) {
+            sends.last = index;
         } else {
-            self.by_hop.insert(key, index);
+            self.by_hop.insert(
+                key,
+                Sends {
+                    first: index,
+                    last: index,
+                },
+            );
         }
         Ok(index)
     }
 
     /// Finds the first send for a hop, along with its local endpoint
     pub(super) fn first_send(&self, id: InterfaceId, ip: Ipv4Addr) -> Option<(usize, SocketAddrV4)> {
-        let index = *self.by_hop.get(&(id, ip))?;
+        let index = self.by_hop.get(&(id, ip))?.first;
         Some((index, self.slots[index].source))
+    }
+
+    /// Borrows a slot's contents until the next operation can reuse it
+    fn datagram(&self, index: usize) -> UdpDatagram<'_> {
+        let slot = &self.slots[index];
+        UdpDatagram {
+            interface: slot.interface,
+            source: slot.source,
+            destination: slot.destination,
+            payload: &slot.payload,
+        }
     }
 
     /// Frees a slot and reports whether it was the last send for its hop
@@ -140,18 +162,19 @@ impl Buffers {
         let key = (slot.interface, send.gateway.unwrap_or(*slot.destination.ip()));
         let next = send.next_at_hop;
         let previous = send.previous_at_hop;
-        if let Some(links) = previous.and_then(|i| self.slots[i].send.as_mut()) {
-            links.next_at_hop = next;
-        } else if let Some(next) = next {
-            if let Some(head) = self.by_hop.get_mut(&key) {
-                *head = next;
-            }
-        } else {
+        if previous.is_none() && next.is_none() {
             self.by_hop.remove(&key);
             return true;
         }
+        if let Some(links) = previous.and_then(|i| self.slots[i].send.as_mut()) {
+            links.next_at_hop = next;
+        } else if let (Some(sends), Some(next)) = (self.by_hop.get_mut(&key), next) {
+            sends.first = next;
+        }
         if let Some(links) = next.and_then(|i| self.slots[i].send.as_mut()) {
             links.previous_at_hop = previous;
+        } else if let (Some(sends), Some(previous)) = (self.by_hop.get_mut(&key), previous) {
+            sends.last = previous;
         }
         false
     }
@@ -212,7 +235,7 @@ impl Queue {
     }
 
     /// Unlinks a datagram and reports whether it was the last send for its hop
-    pub(super) fn remove(&mut self, buffers: &mut Buffers, index: usize) -> bool {
+    fn remove(&mut self, buffers: &mut Buffers, index: usize) -> bool {
         let slot = &buffers.slots[index];
         let previous = slot.send.as_ref().and_then(|send| send.previous_in_socket);
         let next = slot.next;
@@ -257,18 +280,18 @@ impl Queue {
         }
     }
 
-    /// Takes the oldest datagram and makes its slot available for reuse
-    /// as soon as the borrower releases the payload
+    /// Lends the selected datagram until its slot can be reused and reports
+    /// whether this was the last send for its hop
+    pub(super) fn take<'a>(&mut self, buffers: &'a mut Buffers, index: usize) -> (UdpDatagram<'a>, bool) {
+        let last = self.remove(buffers, index);
+        (buffers.datagram(index), last)
+    }
+
+    /// Takes the oldest received datagram
     pub(super) fn pop<'a>(&mut self, buffers: &'a mut Buffers) -> Option<UdpDatagram<'a>> {
         let index = self.first?;
-        self.remove(buffers, index);
-        let slot = &buffers.slots[index];
-        Some(UdpDatagram {
-            interface: slot.interface,
-            source: slot.source,
-            destination: slot.destination,
-            payload: &slot.payload,
-        })
+        let (datagram, _) = self.take(buffers, index);
+        Some(datagram)
     }
 
     /// Returns all received datagrams to the free list on close

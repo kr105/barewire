@@ -47,6 +47,8 @@ pub(crate) struct Neighbors {
     ready: List,
     /// Outstanding requests in send order, all with the same timeout
     waiting: List,
+    /// Neighbors with a usable MAC and queued UDP sends
+    udp_ready: List,
     /// How many neighbors fit the table
     max: usize,
     /// How long a neighbor is used without confirming it again
@@ -69,6 +71,8 @@ struct Neighbor {
     passive_links: Option<Links>,
     /// Its links in the queue selected by `lookup`
     queue_links: Option<Links>,
+    /// Independent of ARP retries because a MAC stays usable during reconfirmation
+    udp_links: Option<Links>,
 }
 
 /// Which queue holds a neighbor and how many requests have gone out
@@ -89,6 +93,7 @@ impl Neighbors {
             candidates: List::new(|neighbor| &mut neighbor.queue_links),
             ready: List::new(|neighbor| &mut neighbor.queue_links),
             waiting: List::new(|neighbor| &mut neighbor.queue_links),
+            udp_ready: List::new(|neighbor| &mut neighbor.udp_links),
             max,
             confirm_after,
         }
@@ -123,12 +128,43 @@ impl Neighbors {
             self.canceled.remove(&mut self.table, ip);
             return Ok(None);
         };
-        let should_ask = self.is_old(at, now) && matches!(neighbor.lookup, Lookup::Confirmed);
         self.passive.remove(&mut self.table, ip); // now in use
-        if should_ask {
+        self.reconfirm_if_old(now, ip, at);
+        Ok(Some(mac))
+    }
+
+    /// Starts a single reconfirmation even if several packets use an old MAC
+    fn reconfirm_if_old(&mut self, now: Duration, ip: Ipv4Addr, at: Duration) {
+        if self.is_old(at, now) && matches!(self.table[&ip].lookup, Lookup::Confirmed) {
             self.move_to(ip, Lookup::Ready { sent: 0, at: now });
         }
-        Ok(Some(mac))
+    }
+
+    /// Gives a resolved hop a turn without delaying sends already waiting there
+    pub(crate) fn schedule_udp(&mut self, ip: Ipv4Addr) {
+        if self.table[&ip].udp_links.is_none() {
+            self.udp_ready.put_last(&mut self.table, ip);
+        }
+    }
+
+    /// Removes a drained hop and reports whether it was ready to transmit
+    pub(crate) fn unschedule_udp(&mut self, ip: Ipv4Addr) -> bool {
+        self.udp_ready.remove(&mut self.table, ip)
+    }
+
+    pub(crate) fn has_ready_udp(&self) -> bool {
+        self.udp_ready.first.is_some()
+    }
+
+    /// Selects the next hop in turn and checks its MAC at transmission time
+    pub(crate) fn next_udp(&mut self, now: Duration) -> Option<(Ipv4Addr, MacAddress)> {
+        let ip = self.udp_ready.first?;
+        let (mac, at) = self.table.get(&ip)?.known?;
+        self.reconfirm_if_old(now, ip, at);
+        if self.udp_ready.last != Some(ip) {
+            self.udp_ready.put_last(&mut self.table, ip);
+        }
+        Some((ip, mac))
     }
 
     /// Updates a neighbor's MAC and reports whether packets can now leave
@@ -180,6 +216,7 @@ impl Neighbors {
     pub(crate) fn forget(&mut self, ip: Ipv4Addr) {
         self.canceled.remove(&mut self.table, ip);
         self.passive.remove(&mut self.table, ip);
+        self.udp_ready.remove(&mut self.table, ip);
         self.remove_from_queue(ip);
         self.table.remove(&ip);
     }
@@ -252,11 +289,21 @@ impl Neighbors {
             .min()
     }
 
-    /// Returns the first candidate if its confirmation is old enough to replace it
+    /// Finds the oldest replaceable MAC, retaining those needed by queued sends
     fn old_neighbor(&self, now: Duration) -> Option<Ipv4Addr> {
-        let ip = self.candidates.first?;
-        let (_, at) = self.table.get(&ip)?.known?;
-        if self.is_old(at, now) { Some(ip) } else { None }
+        let mut next = self.candidates.first;
+        while let Some(ip) = next {
+            let neighbor = self.table.get(&ip)?;
+            let (_, at) = neighbor.known?;
+            if !self.is_old(at, now) {
+                break;
+            }
+            if neighbor.udp_links.is_none() {
+                return Some(ip);
+            }
+            next = neighbor.queue_links.as_ref()?.next;
+        }
+        None
     }
 
     /// Returns `true` if a confirmation at `at` has to be confirmed again
@@ -329,6 +376,7 @@ impl Neighbors {
             canceled_links: None,
             passive_links: None,
             queue_links: None,
+            udp_links: None,
         };
         self.table.insert(ip, neighbor);
         if mac.is_some() {
@@ -377,13 +425,15 @@ impl List {
         self.join(table, Some(ip), None);
     }
 
-    /// Removes a neighbor, if it is in the list
-    fn remove(&mut self, table: &mut Table, ip: Ipv4Addr) {
+    /// Removes a neighbor and reports whether it was in the list
+    fn remove(&mut self, table: &mut Table, ip: Ipv4Addr) -> bool {
         let neighbor = table.get_mut(&ip);
         let links = neighbor.and_then(|neighbor| (self.links)(neighbor).take());
-        if let Some(Links { previous, next }) = links {
-            self.join(table, previous, next);
-        }
+        let Some(Links { previous, next }) = links else {
+            return false;
+        };
+        self.join(table, previous, next);
+        true
     }
 
     /// Puts `next` right after `previous`

@@ -174,7 +174,7 @@ impl Stack {
     /// Queues a complete datagram for the peer set by [`udp_connect`](Self::udp_connect)
     ///
     /// As with [`udp_send_to`](Self::udp_send_to), success means that the
-    /// stack copied the payload. [`Stack::transmit`] does not yet emit UDP frames
+    /// stack copied the payload for [`Stack::transmit`]
     ///
     /// # Errors
     ///
@@ -190,7 +190,8 @@ impl Stack {
     /// copies the payload, which may be empty, and starts ARP if necessary
     /// using the last time supplied to the stack. After an idle period,
     /// call [`Stack::advance_time`] before sending. Changing peers keeps
-    /// queued sends. [`Stack::transmit`] does not yet emit UDP frames
+    /// queued sends. [`Stack::transmit`] can send the datagram once its
+    /// next hop has a MAC address
     ///
     /// # Errors
     ///
@@ -246,7 +247,7 @@ impl Stack {
                 QueueError::Full => Error::SendQueueFull,
                 QueueError::OutOfMemory => Error::OutOfMemory,
             })?;
-        if let Err(err) = interface.resolve_neighbor(self.now, route.next_hop) {
+        if let Err(err) = interface.prepare_udp_send(self.now, route.next_hop) {
             self.udp.buffers.release(index);
             return Err(match err {
                 InsertError::Full => Error::NeighborTableFull,
@@ -266,7 +267,7 @@ impl Stack {
     pub fn udp_close(&mut self, id: UdpSocketId) -> Result<(), Error> {
         self.udp.close(id, |route, last| {
             if last {
-                self.interfaces[route.interface.0].cancel_unused_lookup(route.next_hop);
+                self.interfaces[route.interface.0].udp_drained(route.next_hop);
             }
         })
     }
@@ -323,14 +324,17 @@ impl Sockets {
             })
     }
 
+    /// Takes the oldest datagram for a hop and reports whether it was the last
+    pub(super) fn take_send(&mut self, id: InterfaceId, ip: Ipv4Addr) -> Option<(UdpDatagram<'_>, bool)> {
+        let (index, source) = self.buffers.first_send(id, ip)?;
+        let socket = Self::bound_socket(&mut self.bound, source)?;
+        Some(socket.outgoing.take(&mut self.buffers, index))
+    }
+
     /// Releases only datagrams for the expired neighbor on this link
     pub(super) fn expire(&mut self, id: InterfaceId, ip: Ipv4Addr) -> usize {
         let mut dropped = 0;
-        while let Some((index, source)) = self.buffers.first_send(id, ip) {
-            let Some(socket) = Self::bound_socket(&mut self.bound, source) else {
-                break;
-            };
-            socket.outgoing.remove(&mut self.buffers, index);
+        while self.take_send(id, ip).is_some() {
             dropped += 1;
         }
         dropped
@@ -355,13 +359,6 @@ impl Sockets {
                 &mut discarded,
             );
         }
-    }
-
-    /// Takes the oldest queued send for inspection by the socket tests
-    #[cfg(test)]
-    pub(super) fn pop_outgoing(&mut self, id: UdpSocketId) -> Option<UdpDatagram<'_>> {
-        let socket = id.get_mut(&mut self.bound).unwrap();
-        socket.outgoing.pop(&mut self.buffers)
     }
 
     fn bind(&mut self, mut local: SocketAddrV4) -> Result<UdpSocketId, Error> {

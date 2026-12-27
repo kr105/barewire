@@ -2,8 +2,7 @@
 
 Interfaces, neighbors, routes and sockets form one state machine that does
 no I/O. The stack uses `no_std` with `alloc`. It handles ARP, answers pings
-and receives UDP datagrams over IPv4. It queues outgoing UDP datagrams
-and resolves their next hops. `Stack::transmit` does not yet emit UDP frames.
+and sends and receives UDP datagrams over IPv4.
 
 ## UDP sockets
 
@@ -48,6 +47,14 @@ fn main() -> Result<(), Error> {
     stack.udp_send_to(socket, other, b"hello")?;
     assert_eq!(stack.udp_peer_addr(socket)?, Some(peer));
 
+    // Hand each complete frame to the device before reusing the buffer
+    let mut buffer = [0; 1514];
+    while let Some(len) = stack.transmit(Duration::ZERO, interface, &mut buffer)? {
+        let frame = &buffer[..len];
+        // Both neighbors are unknown, so the first frames are ARP requests
+        assert_eq!(&frame[12..14], &[0x08, 0x06]);
+    }
+
     // Drain the queue after feeding received frames to the stack
     while let Some(datagram) = stack.udp_recv(socket)? {
         assert_eq!(datagram.source, peer);
@@ -70,6 +77,23 @@ to the stack for reuse.
 The stack counts drops on the receiving interface. This includes datagrams
 with a bad checksum, no bound socket, a mismatched peer or a full queue.
 ICMP errors for closed ports are still pending.
+
+## Transmitting frames
+
+Call `stack.transmit(now, interface, buffer)` while the device has room.
+Each `Some(len)` gives you one complete Ethernet frame in `buffer[..len]`.
+Stop on `None` and check `next_deadline` again after receiving frames or
+queueing sends. A deadline of zero means a frame is ready now.
+
+The stack writes the IPv4 and UDP headers and checksums directly into
+the buffer. Allow 14 bytes for Ethernet plus the interface MTU. A frame
+that does not fit is dropped and counted in `drops.buffer_too_short`.
+The same call can still return a smaller frame.
+
+Datagrams for the same next hop on one interface leave in send order.
+Ready hops take turns, so a datagram waiting for ARP does not block a
+later send to another hop. A queued send keeps its resolved neighbor
+in the table and uses its latest MAC address at transmission time.
 
 ## Waiting for ARP
 

@@ -1,13 +1,14 @@
-//! The IPv4 that the stack receives, and the replies it sends
+//! The IPv4 packets the stack receives and sends
 
 use core::net::{Ipv4Addr, SocketAddrV4};
 use core::time::Duration;
 
 use barewire_packet::icmpv4::{self, MessageType};
-use barewire_packet::{IpProtocol, ipv4, udp};
+use barewire_packet::{self as packet, IpProtocol, MacAddress, ethernet, ipv4, udp};
 
 use super::{InterfaceId, Stack, UdpDatagram};
-use crate::counters::DropReason;
+use crate::counters::{BufferTooShort, DropReason};
+use crate::interface::Interface;
 
 /// The TTL of the packets the stack sends: the default that IANA recommends,
 /// in the IP Time to Live Parameter list of its Internet Protocol Version 4
@@ -110,14 +111,44 @@ impl Stack {
             .ok_or(DropReason::ReplyTooLong)?;
         let interface = &mut self.interfaces[route.interface.0];
         let packet = interface.add_echo_reply(now, route.next_hop, len)?;
-        let mut header = ipv4::Packet::init(&mut *packet)?;
-        // A packet that is never fragmented needs no identification (RFC 6864)
-        header.set_dont_fragment(true);
-        header.set_ttl(TTL);
-        header.set_protocol(IpProtocol::ICMP);
-        header.set_source(route.source);
-        header.set_destination(destination);
-        header.fill_checksum();
-        Ok(&mut packet[ipv4::MIN_HEADER_LEN..])
+        Ok(write_header(packet, IpProtocol::ICMP, route.source, destination)?)
     }
+}
+
+/// Writes a complete UDP frame into the device buffer and returns its length
+pub(super) fn write_udp(
+    interface: &Interface,
+    buffer: &mut [u8],
+    mac: MacAddress,
+    datagram: UdpDatagram<'_>,
+) -> Result<usize, BufferTooShort> {
+    let len = ipv4::MIN_HEADER_LEN + udp::HEADER_LEN + datagram.payload.len();
+    let packet = interface.ipv4_frame(buffer, mac, len)?;
+    let source = *datagram.source.ip();
+    let destination = *datagram.destination.ip();
+    let payload = write_header(packet, IpProtocol::UDP, source, destination)?;
+    let mut udp = udp::Datagram::init(payload)?;
+    udp.set_source_port(datagram.source.port());
+    udp.set_destination_port(datagram.destination.port());
+    udp.payload_mut().copy_from_slice(datagram.payload);
+    udp.fill_ipv4_checksum(source, destination);
+    Ok(ethernet::HEADER_LEN + len)
+}
+
+/// Writes an IPv4 header without options and returns the payload to fill
+fn write_header(
+    packet: &mut [u8],
+    protocol: IpProtocol,
+    source: Ipv4Addr,
+    destination: Ipv4Addr,
+) -> Result<&mut [u8], packet::Error> {
+    let mut header = ipv4::Packet::init(&mut *packet)?;
+    // A packet that is never fragmented needs no identification (RFC 6864)
+    header.set_dont_fragment(true);
+    header.set_ttl(TTL);
+    header.set_protocol(protocol);
+    header.set_source(source);
+    header.set_destination(destination);
+    header.fill_checksum();
+    Ok(&mut packet[ipv4::MIN_HEADER_LEN..])
 }

@@ -207,6 +207,13 @@ fn udp_and_echo_reuse_their_slots_after_arp_expires() {
         }
         assert_eq!(host.receive(&arp(Operation::REPLY, PEER, IP)), Received::Handled);
         host.expect_echo_reply(PEER);
+        for _ in 0..1_000 {
+            let frame = host.transmit().unwrap();
+            assert!(frame.ends_with(b"waiting"));
+            host.stack.udp_send_to(id, peer, b"waiting").unwrap();
+        }
+        assert!(host.transmit().unwrap().ends_with(b"waiting"));
+        assert_eq!(host.stack.next_deadline(), None);
     });
     assert_eq!(calls, 0);
     let drops = host.stack.counters(host.id).unwrap().drops;

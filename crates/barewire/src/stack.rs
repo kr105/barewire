@@ -25,8 +25,7 @@ pub use udp::{UdpDatagram, UdpSocketId};
 /// The time never goes back.
 ///
 /// It handles ARP (RFC 826) and answers pings (RFC 792). [Bound UDP
-/// sockets](Self::udp_bind) receive datagrams and queue outgoing ones
-/// (RFC 768). [`transmit`](Self::transmit) does not yet emit UDP frames
+/// sockets](Self::udp_bind) send and receive datagrams over IPv4 (RFC 768)
 pub struct Stack {
     seed: Seed,
     /// Socket operations take place at the last time supplied by the caller
@@ -120,7 +119,7 @@ impl Stack {
         if interface.configure(config)? {
             self.udp.discard_sends(
                 |_, route, _| route.interface == id,
-                |_, _| interface.count_reconfigured(1),
+                |route, last| interface.udp_invalidated(route.next_hop, last),
             );
         }
         Ok(())
@@ -164,13 +163,7 @@ impl Stack {
     fn routes_changed(&mut self, id: InterfaceId) {
         self.udp.discard_sends(
             |local, route, destination| self.routes.lookup(local, destination, None) != Some(route),
-            |route, last| {
-                let interface = &mut self.interfaces[route.interface.0];
-                interface.count_reconfigured(1);
-                if last {
-                    interface.cancel_unused_lookup(route.next_hop);
-                }
-            },
+            |route, last| self.interfaces[route.interface.0].udp_invalidated(route.next_hop, last),
         );
         self.interfaces[id.0].routes_changed(self.routes.of(id), |ip| self.udp.has_sends(id, ip));
     }
@@ -263,7 +256,8 @@ impl Stack {
     pub fn receive(&mut self, now: Duration, id: InterfaceId, frame: &[u8]) -> Result<Received, Error> {
         self.interfaces.get(id.0).ok_or(Error::UnknownInterface)?;
         self.advance_time(now);
-        let handled = match self.interfaces[id.0].receive(now, self.routes.of(id), frame) {
+        let incoming = self.interfaces[id.0].receive(now, self.routes.of(id), frame, |ip| self.udp.has_sends(id, ip));
+        let handled = match incoming {
             Ok(Some(packet)) => self.receive_ipv4(now, id, packet),
             Ok(None) => Ok(()),
             Err(reason) => Err(reason),
@@ -274,8 +268,9 @@ impl Stack {
     /// Writes the next frame to send now through an interface at the start of
     /// `buffer`, and returns its length
     ///
-    /// Each interface sends replies in the order they become ready. While ARP
-    /// requests are due, it sends at most four replies before the earliest request
+    /// Ready UDP datagrams alternate with replies and ARP requests. At most
+    /// four replies precede a due ARP request. UDP sends to the same next hop
+    /// leave in order. Other hops can transmit while one waits for ARP
     ///
     /// Returns `Ok(None)` if there is nothing to send. A buffer that fits the
     /// Ethernet header and the [`mtu`](InterfaceConfig::mtu) fits any frame:
@@ -287,7 +282,26 @@ impl Stack {
     pub fn transmit(&mut self, now: Duration, id: InterfaceId, buffer: &mut [u8]) -> Result<Option<usize>, Error> {
         self.interfaces.get(id.0).ok_or(Error::UnknownInterface)?;
         self.advance_time(now);
-        Ok(self.interfaces[id.0].transmit(now, self.routes.of(id), buffer))
+        let interface = &mut self.interfaces[id.0];
+        loop {
+            let result = if let Some(control) = interface.transmit_control(now, self.routes.of(id), buffer) {
+                control
+            } else if let Some((ip, mac)) = interface.next_udp(now) {
+                let Some((datagram, last)) = self.udp.take_send(id, ip) else {
+                    interface.udp_drained(ip);
+                    continue;
+                };
+                if last {
+                    interface.udp_drained(ip);
+                }
+                ipv4::write_udp(interface, buffer, mac, datagram)
+            } else {
+                return Ok(None);
+            };
+            if let Some(len) = interface.count_transmit(result) {
+                return Ok(Some(len));
+            }
+        }
     }
 
     /// Returns when to call [`transmit`](Self::transmit) next, on every

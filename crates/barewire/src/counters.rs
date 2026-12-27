@@ -103,8 +103,8 @@ impl From<InsertError> for DropReason {
 /// A frame to send did not fit the buffer to write it in
 pub(crate) struct BufferTooShort;
 
-/// Writing an Ethernet header or an ARP packet fails only if its buffer is too
-/// short
+/// Outgoing packet lengths are validated before queueing, so writing
+/// them can fail only when the device buffer is too short
 impl From<packet::Error> for BufferTooShort {
     fn from(_: packet::Error) -> Self {
         Self

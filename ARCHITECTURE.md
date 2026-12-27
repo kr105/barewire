@@ -183,11 +183,17 @@ wait(stack.next_deadline(), &device);
   the route again using the socket's binding. It discards a send if the
   selected interface, source or next hop changes. Reconfiguring an
   interface itself discards all sends on that interface.
-- **Replies do not hold back the rest.** What the stack builds from its state,
-  such as an ARP request or the data of a socket, gets a turn after a few
-  replies at most, even if new ones keep arriving. ARP requests leave in the
-  order they are due, whether first requests or retries. When only one kind
-  of frame is ready, it can use every buffer.
+- **UDP sends to the same next hop leave in order.** Each interface keeps
+  a list of resolved neighbors with queued datagrams. They take turns
+  sending one datagram each. A queued datagram keeps its neighbor in
+  the table and uses the current MAC when the device lends a buffer.
+  The stack writes the Ethernet, IPv4 and UDP headers there and computes
+  both checksums using the packet's endpoints, even through a gateway.
+- **Replies do not hold back the rest.** UDP alternates with replies and
+  ARP requests whenever both have work. At most four replies precede a
+  due ARP request. ARP requests leave in deadline order, whether first
+  requests or retries. When only one kind of frame is ready, it can use
+  every buffer.
 
 ## One instance, one thread
 

@@ -65,6 +65,8 @@ pub(crate) struct Interface {
     replies: Replies,
     /// Replies taken since the last check, across calls to `transmit`
     reply_burst: u8,
+    /// Alternate control traffic and UDP when both have work
+    udp_turn: bool,
     counters: Counters,
 }
 
@@ -77,6 +79,7 @@ impl Interface {
             neighbors: Neighbors::new(config.max_neighbors, config.confirm_neighbors_after, seed),
             replies: config.reserve_replies()?,
             reply_burst: 0,
+            udp_turn: false,
             counters: Counters::default(),
         })
     }
@@ -97,9 +100,12 @@ impl Interface {
         Ok(true)
     }
 
-    /// Ensures the next hop has a usable MAC or an active ARP lookup
-    pub(crate) fn resolve_neighbor(&mut self, now: Duration, ip: Ipv4Addr) -> Result<Option<MacAddress>, InsertError> {
-        self.neighbors.find(now, ip)
+    /// Schedules UDP for a known hop or starts ARP to resolve it
+    pub(crate) fn prepare_udp_send(&mut self, now: Duration, ip: Ipv4Addr) -> Result<(), InsertError> {
+        if self.neighbors.find(now, ip)?.is_some() {
+            self.neighbors.schedule_udp(ip);
+        }
+        Ok(())
     }
 
     /// Returns the maximum packet length without the Ethernet header
@@ -112,13 +118,24 @@ impl Interface {
         &self.counters
     }
 
-    pub(crate) fn count_reconfigured(&mut self, dropped: usize) {
+    /// Counts a send invalidated by a configuration change and retires its
+    /// hop when no other datagrams use it
+    pub(crate) fn udp_invalidated(&mut self, ip: Ipv4Addr, last: bool) {
+        self.count_reconfigured(1);
+        if last {
+            self.udp_drained(ip);
+        }
+    }
+
+    fn count_reconfigured(&mut self, dropped: usize) {
         self.counters.drops.reconfigured += dropped as u64;
     }
 
-    /// Cancels an unresolved lookup after its last UDP send was removed
-    /// unless an echo reply still needs it
-    pub(crate) fn cancel_unused_lookup(&mut self, ip: Ipv4Addr) {
+    /// Stops scheduling a drained hop and cancels any lookup unused by echoes
+    pub(crate) fn udp_drained(&mut self, ip: Ipv4Addr) {
+        if self.neighbors.unschedule_udp(ip) {
+            return;
+        }
         if !self.replies.has_pending(ip) {
             self.neighbors.cancel_lookup(ip);
         }
@@ -151,12 +168,13 @@ impl Interface {
     /// Handles a frame that arrived, and returns the IPv4 packet that it
     /// carries for the stack, if any
     ///
-    /// ARP belongs to the link, and is answered here.
+    /// ARP belongs to the link, and is answered here
     pub(crate) fn receive<'a>(
         &mut self,
         now: Duration,
         routes: InterfaceRoutes<'_>,
         bytes: &'a [u8],
+        has_sends: impl FnOnce(Ipv4Addr) -> bool,
     ) -> Result<Option<&'a [u8]>, DropReason> {
         let frame = Frame::new(bytes)?;
         if frame.source().is_multicast() {
@@ -164,7 +182,7 @@ impl Interface {
         }
         match frame.ethertype() {
             EtherType::ARP => {
-                self.handle_arp(now, routes, &frame)?;
+                self.handle_arp(now, routes, &frame, has_sends)?;
                 Ok(None) // nothing is left for the stack
             }
             EtherType::IPV4 => {
@@ -203,35 +221,63 @@ impl Interface {
         }
     }
 
-    /// Sends one frame, giving ARP a turn after a bounded burst of replies
-    pub(crate) fn transmit(&mut self, now: Duration, routes: InterfaceRoutes<'_>, buffer: &mut [u8]) -> Option<usize> {
-        loop {
-            let request = if !self.replies.has_ready() || self.reply_burst == MAX_REPLY_BURST {
-                self.reply_burst = 0;
-                self.send_arp_request(now, routes, buffer)
-            } else {
-                None
-            };
-            let result = if let Some(request) = request {
-                request
-            } else {
-                let reply = self.replies.send(buffer)?;
-                self.reply_burst += 1;
-                reply
-            };
-            match result {
-                Ok(len) => {
-                    self.counters.sent += 1;
-                    return Some(len);
-                }
-                Err(BufferTooShort) => self.counters.drops.buffer_too_short += 1,
+    /// Sends a reply or an ARP request, yielding alternate turns to ready UDP
+    pub(crate) fn transmit_control(
+        &mut self,
+        now: Duration,
+        routes: InterfaceRoutes<'_>,
+        buffer: &mut [u8],
+    ) -> Option<Result<usize, BufferTooShort>> {
+        let udp_ready = self.neighbors.has_ready_udp();
+        if self.udp_turn && udp_ready {
+            return None;
+        }
+        self.udp_turn = udp_ready;
+        if !self.replies.has_ready() || self.reply_burst == MAX_REPLY_BURST {
+            self.reply_burst = 0;
+            if let Some(request) = self.send_arp_request(now, routes, buffer) {
+                return Some(request);
             }
         }
+        let reply = self.replies.send(buffer)?;
+        self.reply_burst += 1;
+        Some(reply)
     }
 
-    /// Returns when a reply is ready or an ARP timer is due
+    /// Gives UDP a turn and returns the next hop and its current MAC
+    pub(crate) fn next_udp(&mut self, now: Duration) -> Option<(Ipv4Addr, MacAddress)> {
+        self.udp_turn = false;
+        self.neighbors.next_udp(now)
+    }
+
+    /// Writes the Ethernet header and lends exactly the requested IPv4 packet
+    pub(crate) fn ipv4_frame<'a>(
+        &self,
+        buffer: &'a mut [u8],
+        mac: MacAddress,
+        packet_len: usize,
+    ) -> Result<&'a mut [u8], BufferTooShort> {
+        let frame = buffer
+            .get_mut(..ethernet::HEADER_LEN + packet_len)
+            .ok_or(BufferTooShort)?;
+        write_header(frame, mac, self.config.mac, EtherType::IPV4)?;
+        Ok(&mut frame[ethernet::HEADER_LEN..])
+    }
+
+    /// Counts the frame or the drop and returns the length only on success
+    pub(crate) fn count_transmit(&mut self, result: Result<usize, BufferTooShort>) -> Option<usize> {
+        let len = result.ok();
+        if len.is_some() {
+            self.counters.sent += 1;
+        } else {
+            self.counters.drops.buffer_too_short += 1;
+        }
+        len
+    }
+
+    /// Returns when a reply or datagram is ready or an ARP timer is due
     pub(crate) fn next_deadline(&self) -> Option<Duration> {
-        if self.replies.has_ready() {
+        if self.replies.has_ready() || self.neighbors.has_ready_udp() {
             return Some(Duration::ZERO); // now
         }
         self.neighbors.next_deadline()
@@ -269,7 +315,7 @@ impl Interface {
         if !self.replies.can_queue_echo(next_hop) {
             return Err(DropReason::NoReplySlot);
         }
-        if let Some(mac) = self.resolve_neighbor(now, next_hop)? {
+        if let Some(mac) = self.neighbors.find(now, next_hop)? {
             return self.add_reply(mac, EtherType::IPV4, len);
         }
         let (frame, replaced) = self

@@ -13,9 +13,9 @@ use crate::neighbors::Confirmation;
 use crate::routes::InterfaceRoutes;
 
 impl Interface {
-    /// Updates the sender's MAC address and answers requests for this interface
-    /// as in Packet Reception (RFC 826). A failed attempt to learn the sender
-    /// still allows a reply using the MAC in the request
+    /// Updates the sender's MAC, wakes waiting traffic and answers requests for
+    /// this interface as in Packet Reception (RFC 826). A failed attempt to learn
+    /// the sender still allows a reply using the MAC in the request
     ///
     /// A reply from a neighbor outside the table is dropped as unsolicited
     pub(super) fn handle_arp(
@@ -23,6 +23,7 @@ impl Interface {
         now: Duration,
         routes: InterfaceRoutes<'_>,
         frame: &Frame<&[u8]>,
+        has_sends: impl FnOnce(Ipv4Addr) -> bool,
     ) -> Result<(), DropReason> {
         if frame.destination() != self.config.mac && !frame.destination().is_broadcast() {
             return Err(DropReason::NotForUs);
@@ -45,6 +46,9 @@ impl Interface {
         };
         // Even a request for another host can complete our lookup (RFC 826)
         if change == Confirmation::Resolved {
+            if has_sends(sender_ip) {
+                self.neighbors.schedule_udp(sender_ip);
+            }
             if let Some(reply) = self.replies.resolve(sender_ip) {
                 write_header(reply, sender_mac, self.config.mac, EtherType::IPV4)?;
             }

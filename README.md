@@ -26,13 +26,24 @@ lessons on every project.
 
 - [`barewire-packet`](crates/barewire-packet): views over packet buffers
 - [`barewire`](crates/barewire): the stack, with ARP, ping replies and UDP
-  reception over IPv4. The stack queues outgoing UDP datagrams and
-  resolves their next hops with ARP. UDP frames do not yet leave the stack
+  sockets that send and receive datagrams over IPv4
 - [`barewire-linux`](crates/barewire-linux): what the Linux devices share
 - [`barewire-tap`](crates/barewire-tap): a TAP device
 - [`barewire-xdp`](crates/barewire-xdp): `AF_XDP` sockets (empty for now)
 
 How they fit together is in [ARCHITECTURE.md](ARCHITECTURE.md).
+
+## Testing UDP against Linux
+
+Run [`scripts/test-linux-udp.sh`](scripts/test-linux-udp.sh) to exchange
+datagrams between barewire and Linux UDP sockets over TAP. The tests
+cover all unfragmented payload sizes at five MTUs, concurrent sockets,
+ARP retries, checksums, queue limits and an off-link destination.
+
+The script needs Linux with unprivileged user namespaces, `/dev/net/tun`,
+`unshare`, `mount` and `ip`. It creates private network and mount namespaces.
+The TAP devices disappear on exit. These tests are skipped by the regular
+`cargo test` run.
 
 ## License
 
