@@ -71,4 +71,23 @@ impl<K: Copy + Eq + Hash, V> List<K, V> {
         }
         true
     }
+
+    /// Checks both directions and both ends in a bounded walk, even if the list has a cycle
+    #[cfg(test)]
+    pub(crate) fn assert_order(&self, table: &mut HashMap<K, V, Seed>, keys: impl Iterator<Item = K>)
+    where
+        K: core::fmt::Debug,
+    {
+        let mut previous = None;
+        let mut next = self.first;
+        for key in keys {
+            assert_eq!(next, Some(key));
+            let links = (self.links)(table.get_mut(&key).unwrap()).as_ref().unwrap();
+            assert_eq!(links.previous, previous);
+            previous = Some(key);
+            next = links.next;
+        }
+        assert_eq!(next, None);
+        assert_eq!(self.last, previous);
+    }
 }

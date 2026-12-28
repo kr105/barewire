@@ -33,6 +33,30 @@ lessons on every project.
 
 How they fit together is in [ARCHITECTURE.md](ARCHITECTURE.md).
 
+## Checking the stack
+
+`cargo test --locked -p barewire --lib '::model::'` runs two deterministic
+comparisons. The [neighbor model](crates/barewire/src/neighbors/model.rs)
+orders a flat table by time and checks ARP requests, expiration, replacement
+and queue links. The [route model](crates/barewire/src/routes/model.rs)
+scans address ranges to choose the interface, source and next hop.
+
+The separate [fuzz workspace](fuzz) uses cargo-fuzz. The `packets` target
+checks packet views against wire bytes and computes checksums independently.
+The `stack` target receives the input as a raw Ethernet frame and then
+uses it to drive ARP, ICMP, UDP, socket operations and virtual time.
+Both targets run in memory.
+
+```sh
+cargo install cargo-fuzz --locked
+cargo fuzz run -s none packets -- -runs=100000
+cargo fuzz run -s none stack -- -runs=100000
+```
+
+These commands use coverage feedback on stable Rust with sanitizers
+disabled. To replay a saved input, replace `-- -runs=100000` with the
+path to the file under `fuzz/artifacts/<target>/`.
+
 ## Testing UDP in memory
 
 The [UDP integration tests](crates/barewire/tests/udp.rs) connect two stacks

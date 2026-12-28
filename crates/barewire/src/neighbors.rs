@@ -8,6 +8,9 @@ use hashbrown::HashMap;
 
 use crate::{Seed, table_list};
 
+#[cfg(test)]
+mod model;
+
 /// How long a neighbor has to answer before it is asked for again
 ///
 /// RFC 1122, section 2.3.2.1, recommends asking once per second at most.

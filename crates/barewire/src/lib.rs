@@ -96,6 +96,16 @@ impl BuildHasher for Seed {
 
 #[cfg(test)]
 mod tests {
+    /// Generate repeatable operation sequences for the reference models
+    pub(crate) fn cases(mut seed: u64) -> impl Iterator<Item = [u8; 8]> {
+        core::iter::from_fn(move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            Some(seed.to_le_bytes())
+        })
+    }
+
     #[test]
     fn packet_formats_are_reexported() {
         assert!(crate::packet::MacAddress::BROADCAST.is_broadcast());

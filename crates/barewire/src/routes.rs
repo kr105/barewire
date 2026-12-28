@@ -10,6 +10,9 @@ use hashbrown::HashMap;
 use crate::stack::InterfaceId;
 use crate::{Error, Seed};
 
+#[cfg(test)]
+mod model;
+
 /// Where to send an IPv4 packet and which source address to put in its header
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Ipv4Route {

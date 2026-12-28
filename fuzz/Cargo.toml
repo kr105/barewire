@@ -1,0 +1,28 @@
+[package]
+name = "barewire-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+barewire = { path = "../crates/barewire" }
+libfuzzer-sys = "0.4"
+
+[[bin]]
+name = "packets"
+path = "fuzz_targets/packets.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "stack"
+path = "fuzz_targets/stack.rs"
+test = false
+doc = false
+bench = false
