@@ -8,6 +8,7 @@ use barewire::{DropReason, Drops, Error, InterfaceConfig, Received};
 
 mod allocator;
 mod host;
+mod udp_exchange;
 
 use host::{CONFIG, Host, IP, PEER, address, arp, other_addresses, ping, udp};
 

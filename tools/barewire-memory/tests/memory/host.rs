@@ -105,8 +105,12 @@ impl Host {
     }
 
     pub fn connected() -> Self {
-        let mut host = Self::new(CONFIG);
-        host.stack.add_address(host.id, IP, 24).unwrap();
+        Self::on_link(IP)
+    }
+
+    pub fn on_link(ip: Ipv4Addr) -> Self {
+        let mut host = Self::new(InterfaceConfig { mac: mac(ip), ..CONFIG });
+        host.stack.add_address(host.id, ip, 24).unwrap();
         host
     }
 

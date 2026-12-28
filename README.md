@@ -33,6 +33,22 @@ lessons on every project.
 
 How they fit together is in [ARCHITECTURE.md](ARCHITECTURE.md).
 
+## Testing UDP in memory
+
+The [UDP integration tests](crates/barewire/tests/udp.rs) connect two stacks
+over a direct link and a simulated IPv4 router. They use virtual time to
+drop an ARP reply, wait for a retry and check that other traffic still
+flows. Both hosts compare the received addresses, ports and payload bytes.
+
+The [allocation test](tools/barewire-memory/tests/memory/udp_exchange.rs)
+fails each allocation in a request and reply in turn. It checks recovery
+on the same two stacks, including retries by the application.
+
+```sh
+cargo test --locked -p barewire --test udp
+cargo test --locked -p barewire-memory --test memory udp_exchange
+```
+
 ## Testing UDP against Linux
 
 Run [`scripts/test-linux-udp.sh`](scripts/test-linux-udp.sh) to exchange

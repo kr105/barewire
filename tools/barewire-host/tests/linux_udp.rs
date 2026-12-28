@@ -25,7 +25,15 @@ struct Link {
 impl Link {
     /// Attaches one stack to its own link so tests can run in parallel
     fn new(number: u8) -> Self {
-        let device = TapDevice::open(&format!("bwudp{number}")).unwrap();
+        let name = format!("bwudp{number}");
+        let device = TapDevice::open(&name).unwrap();
+        // Linux can drop the first ARP reply while the newly attached TAP is still down
+        let state = format!("/sys/class/net/{name}/operstate");
+        let end = Instant::now() + TIMEOUT;
+        while std::fs::read_to_string(&state).unwrap().trim() != "up" {
+            assert!(Instant::now() < end, "{name} did not come up");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let mtu = device.mtu().unwrap();
         let mut stack = Stack::new(barewire_linux::random_seed().unwrap());
         let interface = stack
